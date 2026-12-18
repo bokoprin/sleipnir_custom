@@ -19,6 +19,12 @@ class GestureOverlayView(
 ) : FrameLayout(context) {
 
     var gestureEnabled: Boolean = true
+        set(value) {
+            field = value
+            if (!value) {
+                resetTracking(keepDedicated = false)
+            }
+        }
 
     private val density = resources.displayMetrics.density
     private val scaledDensity = resources.displayMetrics.scaledDensity
@@ -36,6 +42,7 @@ class GestureOverlayView(
     private var multiTouchAborted = false
     private var overflowAborted = false
     private var startedAtEdge = false
+    private var seenS = false
     private var activePointerId = MotionEvent.INVALID_POINTER_ID
     private var startX = 0f
     private var startY = 0f
@@ -95,6 +102,7 @@ class GestureOverlayView(
     fun isDedicatedMode(): Boolean = dedicatedMode
 
     fun enterDedicatedGestureMode() {
+        if (!gestureEnabled) return
         dedicatedMode = !dedicatedMode
         invalidate()
     }
@@ -115,6 +123,7 @@ class GestureOverlayView(
             MotionEvent.ACTION_DOWN -> {
                 multiTouchAborted = false
                 overflowAborted = false
+                seenS = false
                 activePointerId = ev.getPointerId(0)
                 startX = ev.x
                 startY = ev.y
@@ -204,20 +213,42 @@ class GestureOverlayView(
                     resetTracking(keepDedicated = false)
                     return super.dispatchTouchEvent(ev)
                 }
+                val idx = ev.findPointerIndex(activePointerId)
+                if (idx >= 0) {
+                    addPoint(ev.getX(idx), ev.getY(idx))
+                }
+                if (overflowAborted) {
+                    overflowAborted = false
+                    resetTracking(keepDedicated = false)
+                    return super.dispatchTouchEvent(ev)
+                }
                 if (gestureCaptured) {
-                    val idx = ev.findPointerIndex(activePointerId)
-                    if (idx >= 0) {
-                        addPoint(ev.getX(idx), ev.getY(idx))
-                    }
                     val res = RustBridge.recognizeGesture(pointsDp.toFloatArray())
                     val wasDedicated = dedicatedMode
+                    val hadSeenS = seenS
                     resetTracking(keepDedicated = false)
-                    if (res.action != "none" && res.pattern.isNotEmpty()) {
+                    val blockedFallbackClose = hadSeenS &&
+                        (res.action == "close_tab" || res.action == "close_all_tabs")
+                    if (!blockedFallbackClose && res.action != "none" && res.pattern.isNotEmpty()) {
                         onGestureAction(res.action, res.label)
                     } else if (wasDedicated) {
                         invalidate()
                     }
                     return true
+                } else if (trackingPointer && pointsDp.size >= 8) {
+                    // M-1: Recognize gestures completed right on ACTION_UP
+                    val res = RustBridge.recognizeGesture(pointsDp.toFloatArray())
+                    val isVerticalOnly = res.pattern.isNotEmpty() && res.pattern.all { it == 'U' || it == 'D' }
+                    val canTrigger = (res.pattern == "S" || (res.pattern.length >= 2 && !isVerticalOnly)) &&
+                        res.action != "none"
+                    val blockedFallbackClose = seenS &&
+                        (res.action == "close_tab" || res.action == "close_all_tabs")
+                    if (canTrigger && !blockedFallbackClose) {
+                        captureGestureAndCancelChild(ev)
+                        resetTracking(keepDedicated = false)
+                        onGestureAction(res.action, res.label)
+                        return true
+                    }
                 }
                 resetTracking(keepDedicated = false)
             }
@@ -276,6 +307,9 @@ class GestureOverlayView(
         currentPattern = res.pattern
         currentAction = res.action
         currentLabel = res.label
+        if (currentPattern == "S") {
+            seenS = true
+        }
     }
 
     private fun resetTracking(keepDedicated: Boolean) {
@@ -283,6 +317,7 @@ class GestureOverlayView(
         gestureCaptured = false
         if (!keepDedicated) dedicatedMode = false
         startedAtEdge = false
+        seenS = false
         activePointerId = MotionEvent.INVALID_POINTER_ID
         path.reset()
         pointsDp.clear()

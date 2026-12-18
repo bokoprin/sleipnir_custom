@@ -341,6 +341,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             }
             insets
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+        }
         setContentView(outerLayout)
         outerLayout.requestApplyInsets()
     }
@@ -469,16 +472,21 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     }
 
     private fun enterUrlEditMode() {
-        isEditingUrl = true
-        urlDisplayBox.visibility = View.GONE
-        urlEditRow.visibility = View.VISIBLE
-        snapshot.activeTab()?.let {
-            urlInput.setText(if (it.url == "about:blank") "" else it.url)
+        if (findBar.visibility == View.VISIBLE) closeFindBar()
+        if (!isEditingUrl) {
+            isEditingUrl = true
+            urlDisplayBox.visibility = View.GONE
+            urlEditRow.visibility = View.VISIBLE
+            snapshot.activeTab()?.let {
+                urlInput.setText(if (it.url == "about:blank") "" else it.url)
+            }
+            urlInput.selectAll()
         }
         urlInput.requestFocus()
-        urlInput.selectAll()
-        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.showSoftInput(urlInput, InputMethodManager.SHOW_IMPLICIT)
+        urlInput.post {
+            val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(urlInput, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     private fun exitUrlEditMode() {
@@ -974,17 +982,33 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     }
 
     override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+        if (customViewCallback != null) {
+            callback.onCustomViewHidden()
+            return
+        }
+        if (isEditingUrl) exitUrlEditMode()
+        gestureOverlay.exitDedicatedGestureMode()
         fullscreenContainer.removeAllViews()
         fullscreenContainer.addView(view)
         fullscreenContainer.visibility = View.VISIBLE
         customViewCallback = callback
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.apply {
+                hide(WindowInsets.Type.ime() or WindowInsets.Type.systemBars())
+                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        }
     }
 
     override fun onHideCustomView() {
+        val cb = customViewCallback
+        customViewCallback = null
         fullscreenContainer.visibility = View.GONE
         fullscreenContainer.removeAllViews()
-        customViewCallback?.onCustomViewHidden()
-        customViewCallback = null
+        cb?.onCustomViewHidden()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.show(WindowInsets.Type.systemBars())
+        }
     }
 
     override fun onShowFileChooser(
@@ -1008,16 +1032,16 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (fullscreenContainer.visibility == View.VISIBLE) {
+            onHideCustomView()
+            return
+        }
         if (gestureOverlay.isDedicatedMode()) {
             gestureOverlay.exitDedicatedGestureMode()
             return
         }
         if (isEditingUrl) {
             exitUrlEditMode()
-            return
-        }
-        if (fullscreenContainer.visibility == View.VISIBLE) {
-            onHideCustomView()
             return
         }
         if (findBar.visibility == View.VISIBLE) {

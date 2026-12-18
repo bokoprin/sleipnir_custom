@@ -19,6 +19,7 @@ pub enum GestureAction {
     ToggleDesktopMode,
     FindInPage,
     FocusSearch,
+    #[serde(other)]
     None,
 }
 
@@ -116,7 +117,12 @@ pub fn recognize_gesture(
     sensitivity: f32,
     gesture_map: &HashMap<String, GestureAction>,
 ) -> GestureResult {
-    let pattern = quantize_pattern(points_flat, sensitivity);
+    let allow_s = gesture_map
+        .get("S")
+        .copied()
+        .unwrap_or(GestureAction::None)
+        != GestureAction::None;
+    let pattern = quantize_pattern(points_flat, sensitivity, allow_s);
     let action = gesture_map
         .get(&pattern)
         .copied()
@@ -178,7 +184,9 @@ fn is_s_shape(points_flat: &[f32], sensitivity: f32) -> bool {
         return false;
     }
     let sens = sensitivity.clamp(0.4, 2.5);
-    let min_x_seg = 16.0 / sens;
+    let min_x_seg = (22.0 / sens).max(14.0);
+    let min_width = (34.0 / sens).max(20.0);
+    let min_height = (55.0 / sens).max(36.0);
 
     let sx = points_flat[0];
     let sy = points_flat[1];
@@ -188,17 +196,18 @@ fn is_s_shape(points_flat: &[f32], sensitivity: f32) -> bool {
         return false;
     }
 
-    // S-shape must progress overall downward
-    if ey - sy < 55.0 / sens {
+    let total_dy = ey - sy;
+    if total_dy < min_height {
         return false;
     }
 
-    // Reject large upward backtracking (> 22dp) so U-shape or circle won't match S
+    // Track actual extrema (min_x / max_x) to avoid sampling-dependent anchor drift
     let mut prev_y = sy;
     let mut min_x = sx;
     let mut max_x = sx;
-    let mut h_dirs: Vec<i8> = Vec::with_capacity(4);
-    let mut anchor_x = sx;
+    let mut cur_dir: i8 = 0; // -1 = Left, +1 = Right
+    let mut seg_count = 0usize;
+    let mut extreme_x = sx;
 
     let mut i = 2;
     while i + 1 < points_flat.len() {
@@ -215,29 +224,58 @@ fn is_s_shape(points_flat: &[f32], sensitivity: f32) -> bool {
         min_x = min_x.min(x);
         max_x = max_x.max(x);
 
-        let dx = x - anchor_x;
-        if dx.abs() >= min_x_seg {
-            let dir: i8 = if dx > 0.0 { 1 } else { -1 };
-            anchor_x = x;
-            if h_dirs.last().copied() != Some(dir) {
-                h_dirs.push(dir);
-                if h_dirs.len() > 3 {
+        match cur_dir {
+            0 => {
+                let dx = x - extreme_x;
+                if dx <= -min_x_seg {
+                    cur_dir = -1;
+                    seg_count = 1;
+                    extreme_x = x;
+                } else if dx >= min_x_seg {
+                    // Must start by going Left (7 o'clock), not Right
                     return false;
                 }
             }
+            -1 => {
+                if x < extreme_x {
+                    extreme_x = x;
+                } else if x - extreme_x >= min_x_seg {
+                    if seg_count == 1 {
+                        cur_dir = 1;
+                        seg_count = 2;
+                        extreme_x = x;
+                    } else {
+                        // More than 3 segments (L -> R -> L -> R)
+                        return false;
+                    }
+                }
+            }
+            1 => {
+                if x > extreme_x {
+                    extreme_x = x;
+                } else if extreme_x - x >= min_x_seg {
+                    cur_dir = -1;
+                    seg_count = 3;
+                    extreme_x = x;
+                }
+            }
+            _ => return false,
         }
     }
 
-    // Official Sleipnir S-gesture: Left -> Right -> Left (7 o'clock -> 4 o'clock -> 7 o'clock)
-    h_dirs == [-1, 1, -1] && (max_x - min_x) >= 25.0 / sens
+    let width = max_x - min_x;
+    seg_count == 3 && width >= min_width && (width / total_dy) >= 0.30
 }
 
-fn quantize_pattern(points_flat: &[f32], sensitivity: f32) -> String {
+fn quantize_pattern(points_flat: &[f32], sensitivity: f32, allow_s: bool) -> String {
     if points_flat.len() < 4 || points_flat.len() % 2 != 0 {
         return String::new();
     }
+    if !points_flat[0].is_finite() || !points_flat[1].is_finite() {
+        return String::new();
+    }
 
-    if is_s_shape(points_flat, sensitivity) {
+    if allow_s && is_s_shape(points_flat, sensitivity) {
         return "S".to_string();
     }
 
@@ -418,6 +456,10 @@ mod tests {
         // Normal vertical scroll must NOT match S
         let scroll = [150.0, 100.0, 152.0, 160.0, 149.0, 220.0, 151.0, 280.0];
         assert_ne!(recognize_gesture(&scroll, 1.0, &map).pattern, "S");
+
+        // Tall vertical scroll with slight horizontal wobble (H-1 regression) must NOT match S
+        let tall_wobble = [100.0, 0.0, 80.0, 100.0, 120.0, 200.0, 100.0, 300.0];
+        assert_ne!(recognize_gesture(&tall_wobble, 1.0, &map).pattern, "S");
     }
 
     #[test]
