@@ -22,6 +22,7 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import kotlin.math.roundToInt
 
 object BrowserDialogs {
 
@@ -464,9 +465,9 @@ object BrowserDialogs {
     fun showGestureConfigDialog(
         context: Context,
         getSnapshot: () -> BrowserSnapshot,
-        onSetMapping: (String, String) -> Unit,
-        onSetSensitivity: (Float) -> Unit,
-        onResetDefaults: () -> Unit,
+        onSetMapping: (String, String) -> Boolean,
+        onSetSensitivity: (Float) -> Boolean,
+        onResetDefaults: () -> Boolean,
     ) {
         val actions = listOf(
             "close_tab" to "タブを閉じる",
@@ -495,7 +496,7 @@ object BrowserDialogs {
             setPadding((16 * d).toInt(), (10 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
         }
 
-        // Sensitivity slider
+        // Sensitivity slider (L-1: roundToInt)
         val curSens = snapshot.settings.gestureSensitivity
         val sensLabel = TextView(context).apply {
             text = "ジェスチャー感度: ${"%.1f".format(curSens)} (大きいほど短い動きで反応)"
@@ -504,7 +505,7 @@ object BrowserDialogs {
         root.addView(sensLabel)
         val seek = SeekBar(context).apply {
             max = 21 // 0.4 .. 2.5 in 0.1 steps
-            progress = ((curSens - 0.4f) * 10f).toInt().coerceIn(0, 21)
+            progress = ((curSens - 0.4f) * 10f).roundToInt().coerceIn(0, 21)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
                     val v = 0.4f + p * 0.1f
@@ -538,7 +539,13 @@ object BrowserDialogs {
             (280 * d).toInt(),
         ))
 
-        lateinit var parentDlg: AlertDialog
+        fun patternScopeNote(pat: String): String {
+            return when {
+                pat == "L" || pat == "R" -> " [画面端]"
+                pat.all { it == 'U' || it == 'D' } -> " [専用モード]"
+                else -> ""
+            }
+        }
 
         fun rebuildList() {
             listContainer.removeAllViews()
@@ -552,19 +559,21 @@ object BrowserDialogs {
             }
             for ((pat, act) in entries) {
                 val ja = actions.firstOrNull { it.first == act }?.second ?: act
+                val note = patternScopeNote(pat)
                 val rowBtn = Button(context).apply {
-                    text = "${GestureOverlayView.formatPatternArrows(pat)} ($pat)  →  $ja"
+                    text = "${GestureOverlayView.formatPatternArrows(pat)} ($pat)$note  →  $ja"
                     gravity = Gravity.START or Gravity.CENTER_VERTICAL
                     isAllCaps = false
                     setOnClickListener {
                         val actNames = actions.map { it.second }.toTypedArray()
                         val curIdx = actions.indexOfFirst { it.first == act }.coerceAtLeast(0)
                         AlertDialog.Builder(context)
-                            .setTitle("${GestureOverlayView.formatPatternArrows(pat)} ($pat)")
+                            .setTitle("${GestureOverlayView.formatPatternArrows(pat)} ($pat)$note")
                             .setSingleChoiceItems(actNames, curIdx) { d2, aIdx ->
-                                onSetMapping(pat, actions[aIdx].first)
-                                rebuildList()
-                                d2.dismiss()
+                                if (onSetMapping(pat, actions[aIdx].first)) {
+                                    rebuildList()
+                                    d2.dismiss()
+                                }
                             }
                             .setNegativeButton("キャンセル", null)
                             .show()
@@ -577,28 +586,37 @@ object BrowserDialogs {
         rebuildList()
 
         drawBtn.setOnClickListener {
-            showDrawGestureDialog(context, actions) { pat, act ->
-                onSetMapping(pat, act)
-                rebuildList()
+            showDrawGestureDialog(context, actions, getSnapshot) { pat, act ->
+                val ok = onSetMapping(pat, act)
+                if (ok) rebuildList()
+                ok
             }
         }
 
-        parentDlg = AlertDialog.Builder(context)
+        val parentDlg = AlertDialog.Builder(context)
             .setTitle("ジェスチャー設定")
             .setView(root)
-            .setNeutralButton("初期設定に戻す") { _, _ ->
-                onResetDefaults()
-                Toast.makeText(context, "ジェスチャーを初期設定に戻しました", Toast.LENGTH_SHORT).show()
-            }
+            .setNeutralButton("割り当てを初期化", null)
             .setNegativeButton("閉じる", null)
             .create()
+
+        // M-4: Override neutral button so dialog stays open and rebuilds list
+        parentDlg.setOnShowListener {
+            parentDlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                if (onResetDefaults()) {
+                    rebuildList()
+                    Toast.makeText(context, "ジェスチャー割り当てを初期化しました", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
         parentDlg.show()
     }
 
     private fun showDrawGestureDialog(
         context: Context,
         actions: List<Pair<String, String>>,
-        onSave: (pattern: String, action: String) -> Unit,
+        getSnapshot: () -> BrowserSnapshot,
+        onSave: (pattern: String, action: String) -> Boolean,
     ) {
         val d = context.resources.displayMetrics.density
         var recordedPattern = ""
@@ -616,39 +634,56 @@ object BrowserDialogs {
         }
         box.addView(statusTv)
 
-        val pad = GestureRecorderView(context) { pat, label ->
-            recordedPattern = pat
-            statusTv.text = if (pat.isNotEmpty()) {
-                "認識パターン: ${GestureOverlayView.formatPatternArrows(pat)} ($pat)\n現在の割り当て: $label"
-            } else {
-                "認識できませんでした。もう少し大きくはっきり描いてください"
-            }
-        }
-        val padSize = (220 * d).toInt()
-        box.addView(pad, LinearLayout.LayoutParams(padSize, padSize))
-
         val actionLabel = TextView(context).apply {
             text = "割り当てる動作:"
             setPadding(0, (10 * d).toInt(), 0, (4 * d).toInt())
         }
-        box.addView(actionLabel, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ))
-
         val spinner = Spinner(context).apply {
             adapter = ArrayAdapter(
                 context,
                 android.R.layout.simple_spinner_dropdown_item,
                 actions.map { it.second },
             )
+            // M-8: Default to "none" until a pattern is recognized
+            setSelection(actions.indexOfFirst { it.first == "none" }.coerceAtLeast(0))
         }
+
+        lateinit var dlg: AlertDialog
+
+        val pad = GestureRecorderView(context) { pat, label, overflow ->
+            recordedPattern = pat
+            val registerBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            registerBtn?.isEnabled = pat.isNotEmpty()
+
+            if (overflow) {
+                statusTv.text = "軌跡が長すぎます。もう一度短く描いてください"
+            } else if (pat.isNotEmpty()) {
+                val scopeHint = when {
+                    pat == "L" || pat == "R" -> "（通常時は画面端スワイプ / 専用モードで発動）"
+                    pat.all { it == 'U' || it == 'D' } -> "（専用ジェスチャーモード限定で発動）"
+                    else -> "（画面どこでも発動可能）"
+                }
+                statusTv.text = "認識: ${GestureOverlayView.formatPatternArrows(pat)} ($pat) $scopeHint\n現在の割り当て: $label"
+                // M-8: Pre-select current action for this pattern (or "none")
+                val curAct = getSnapshot().settings.gestureMap[pat] ?: "none"
+                val selIdx = actions.indexOfFirst { it.first == curAct }.coerceAtLeast(0)
+                spinner.setSelection(selIdx)
+            } else {
+                statusTv.text = "認識できませんでした。もう少し大きくはっきり描いてください"
+            }
+        }
+        val padSize = (220 * d).toInt()
+        box.addView(pad, LinearLayout.LayoutParams(padSize, padSize))
+        box.addView(actionLabel, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
         box.addView(spinner, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
         ))
 
-        val dlg = AlertDialog.Builder(context)
+        dlg = AlertDialog.Builder(context)
             .setTitle("ジェスチャーを描いて登録")
             .setView(box)
             .setPositiveButton("登録", null)
@@ -656,19 +691,22 @@ object BrowserDialogs {
             .create()
 
         dlg.setOnShowListener {
-            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val posBtn = dlg.getButton(AlertDialog.BUTTON_POSITIVE)
+            posBtn.isEnabled = false
+            posBtn.setOnClickListener {
                 if (recordedPattern.isEmpty()) {
                     Toast.makeText(context, "先に枠内へジェスチャーを描いてください", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
                 val chosenAction = actions[spinner.selectedItemPosition].first
-                onSave(recordedPattern, chosenAction)
-                Toast.makeText(
-                    context,
-                    "登録しました: ${GestureOverlayView.formatPatternArrows(recordedPattern)} → ${actions[spinner.selectedItemPosition].second}",
-                    Toast.LENGTH_SHORT,
-                ).show()
-                dlg.dismiss()
+                if (onSave(recordedPattern, chosenAction)) {
+                    Toast.makeText(
+                        context,
+                        "登録しました: ${GestureOverlayView.formatPatternArrows(recordedPattern)} → ${actions[spinner.selectedItemPosition].second}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    dlg.dismiss()
+                }
             }
         }
         dlg.show()
@@ -676,7 +714,7 @@ object BrowserDialogs {
 
     private class GestureRecorderView(
         context: Context,
-        private val onRecognized: (pattern: String, currentLabel: String) -> Unit,
+        private val onRecognized: (pattern: String, currentLabel: String, overflow: Boolean) -> Unit,
     ) : View(context) {
 
         private val d = resources.displayMetrics.density
@@ -685,6 +723,7 @@ object BrowserDialogs {
         private val pointsDp = ArrayList<Float>(128)
         private var activePointerId = MotionEvent.INVALID_POINTER_ID
         private var aborted = false
+        private var overflowed = false
         private var lastX = 0f
         private var lastY = 0f
 
@@ -711,14 +750,38 @@ object BrowserDialogs {
             canvas.drawPath(path, strokePaint)
         }
 
+        private fun clearRecorder(notifyReset: Boolean) {
+            path.reset()
+            pointsDp.clear()
+            invalidate()
+            if (notifyReset) {
+                onRecognized("", "未割り当て", false)
+            }
+        }
+
+        private fun addSample(x: Float, y: Float) {
+            val dx = x - lastX
+            val dy = y - lastY
+            if (dx * dx + dy * dy < minSampleSq) return
+            if (pointsDp.size >= 512) {
+                overflowed = true
+                return
+            }
+            path.lineTo(x, y)
+            lastX = x
+            lastY = y
+            pointsDp.add(x / d)
+            pointsDp.add(y / d)
+        }
+
         override fun onTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     parent?.requestDisallowInterceptTouchEvent(true)
                     activePointerId = ev.getPointerId(0)
                     aborted = false
-                    path.reset()
-                    pointsDp.clear()
+                    overflowed = false
+                    clearRecorder(notifyReset = true)
                     lastX = ev.x
                     lastY = ev.y
                     path.moveTo(lastX, lastY)
@@ -729,49 +792,51 @@ object BrowserDialogs {
                 }
                 MotionEvent.ACTION_POINTER_DOWN -> {
                     aborted = true
-                    path.reset()
-                    pointsDp.clear()
-                    invalidate()
+                    clearRecorder(notifyReset = true)
                     return true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    if (aborted) return true
+                    if (aborted || overflowed) return true
                     val idx = ev.findPointerIndex(activePointerId)
                     if (idx < 0) return true
-                    val x = ev.getX(idx)
-                    val y = ev.getY(idx)
-                    val dx = x - lastX
-                    val dy = y - lastY
-                    if (dx * dx + dy * dy >= minSampleSq && pointsDp.size < 512) {
-                        path.lineTo(x, y)
-                        lastX = x
-                        lastY = y
-                        pointsDp.add(x / d)
-                        pointsDp.add(y / d)
-                        invalidate()
-                    }
+                    addSample(ev.getX(idx), ev.getY(idx))
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_UP -> {
                     return true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!aborted) {
-                        val idx = ev.findPointerIndex(activePointerId)
-                        if (idx >= 0 && pointsDp.size < 512) {
-                            val x = ev.getX(idx)
-                            val y = ev.getY(idx)
-                            path.lineTo(x, y)
-                            pointsDp.add(x / d)
-                            pointsDp.add(y / d)
-                        }
-                        val res = RustBridge.recognizeGesture(pointsDp.toFloatArray())
-                        onRecognized(res.pattern, res.label)
-                        invalidate()
+                    val allReleased = ev.pointerCount <= 1
+                    if (aborted) {
+                        if (allReleased) aborted = false
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                        clearRecorder(notifyReset = true)
+                        return true
                     }
+                    val idx = ev.findPointerIndex(activePointerId)
+                    if (idx >= 0 && !overflowed) {
+                        addSample(ev.getX(idx), ev.getY(idx))
+                    }
+                    if (overflowed) {
+                        overflowed = false
+                        activePointerId = MotionEvent.INVALID_POINTER_ID
+                        clearRecorder(notifyReset = false)
+                        onRecognized("", "未割り当て", true)
+                        return true
+                    }
+                    // H-4: Use record-mode recognition so 'S' is recognized even if currently unassigned
+                    val res = RustBridge.recognizeGestureForRecord(pointsDp.toFloatArray())
+                    onRecognized(res.pattern, res.label, false)
                     activePointerId = MotionEvent.INVALID_POINTER_ID
+                    invalidate()
                     return true
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     aborted = false
+                    overflowed = false
                     activePointerId = MotionEvent.INVALID_POINTER_ID
+                    clearRecorder(notifyReset = true)
                     return true
                 }
             }

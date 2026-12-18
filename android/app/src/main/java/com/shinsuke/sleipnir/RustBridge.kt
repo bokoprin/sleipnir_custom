@@ -165,6 +165,9 @@ object RustBridge {
     external fun nativeRecognizeGesture(pointsFlat: FloatArray): String?
 
     @JvmStatic
+    external fun nativeRecognizeGestureForRecord(pointsFlat: FloatArray): String?
+
+    @JvmStatic
     external fun nativeNormalizeInput(input: String): String?
 
     @JvmStatic
@@ -193,7 +196,15 @@ object RustBridge {
     }
 
     fun recognizeGesture(pointsFlat: FloatArray): GestureRecognitionResult {
-        val raw = nativeRecognizeGesture(pointsFlat) ?: return GestureRecognitionResult("", "none", "未割り当て")
+        return parseGestureResult(nativeRecognizeGesture(pointsFlat))
+    }
+
+    fun recognizeGestureForRecord(pointsFlat: FloatArray): GestureRecognitionResult {
+        return parseGestureResult(nativeRecognizeGestureForRecord(pointsFlat))
+    }
+
+    private fun parseGestureResult(raw: String?): GestureRecognitionResult {
+        if (raw.isNullOrBlank()) return GestureRecognitionResult("", "none", "未割り当て")
         return try {
             val obj = JSONObject(raw)
             GestureRecognitionResult(

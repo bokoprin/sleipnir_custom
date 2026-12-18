@@ -122,6 +122,16 @@ pub fn recognize_gesture(
         .copied()
         .unwrap_or(GestureAction::None)
         != GestureAction::None;
+    recognize_gesture_with_options(points_flat, sensitivity, gesture_map, allow_s)
+}
+
+/// Recognizes gestures with explicit S-shape toggle (used by the gesture recorder UI).
+pub fn recognize_gesture_with_options(
+    points_flat: &[f32],
+    sensitivity: f32,
+    gesture_map: &HashMap<String, GestureAction>,
+    allow_s: bool,
+) -> GestureResult {
     let pattern = quantize_pattern(points_flat, sensitivity, allow_s);
     let action = gesture_map
         .get(&pattern)

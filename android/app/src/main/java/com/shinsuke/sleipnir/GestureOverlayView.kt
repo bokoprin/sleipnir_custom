@@ -25,6 +25,7 @@ class GestureOverlayView(
         set(value) {
             field = value
             if (!value) {
+                clearFlashHud()
                 resetTracking(keepDedicated = false)
             }
         }
@@ -59,6 +60,12 @@ class GestureOverlayView(
     private var flashAction = ""
     private var flashAlpha = 0f
     private var flashAnimator: ValueAnimator? = null
+
+    // Reusable drawing objects to avoid per-frame allocations in dispatchDraw
+    private val hudRect = RectF()
+    private val hudShadowRect = RectF()
+    private val tempRect = RectF()
+    private val tempCardPath = Path()
 
     private val dedicatedBgPaint = Paint().apply {
         color = Color.argb(130, 0, 0, 0)
@@ -128,9 +135,22 @@ class GestureOverlayView(
 
     fun exitDedicatedGestureMode() {
         if (dedicatedMode) {
-            dedicatedMode = false
-            invalidate()
+            resetTracking(keepDedicated = false)
         }
+    }
+
+    private fun clearFlashHud() {
+        flashAnimator?.cancel()
+        flashAnimator = null
+        flashAction = ""
+        flashAlpha = 0f
+        invalidate()
+    }
+
+    private fun isBlockedFallbackClose(res: GestureRecognitionResult, hadSeenS: Boolean): Boolean {
+        return hadSeenS &&
+            res.pattern != "S" &&
+            (res.action == "close_tab" || res.action == "close_all_tabs")
     }
 
     private fun triggerFlashHud(action: String) {
@@ -166,8 +186,10 @@ class GestureOverlayView(
     }
 
     override fun onDetachedFromWindow() {
-        flashAnimator?.cancel()
-        flashAnimator = null
+        clearFlashHud()
+        resetTracking(keepDedicated = false)
+        multiTouchAborted = false
+        overflowAborted = false
         super.onDetachedFromWindow()
     }
 
@@ -207,25 +229,27 @@ class GestureOverlayView(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
+                val wasCaptured = gestureCaptured
                 multiTouchAborted = true
                 resetTracking(keepDedicated = false)
-                return super.dispatchTouchEvent(ev)
+                return if (wasCaptured) true else super.dispatchTouchEvent(ev)
             }
 
             MotionEvent.ACTION_MOVE -> {
                 if (multiTouchAborted || overflowAborted || !trackingPointer) {
-                    return super.dispatchTouchEvent(ev)
+                    return if (gestureCaptured) true else super.dispatchTouchEvent(ev)
                 }
                 val idx = ev.findPointerIndex(activePointerId)
                 if (idx < 0) {
-                    return super.dispatchTouchEvent(ev)
+                    return if (gestureCaptured) true else super.dispatchTouchEvent(ev)
                 }
                 val x = ev.getX(idx)
                 val y = ev.getY(idx)
                 val added = addPoint(x, y)
                 if (overflowAborted) {
+                    val wasCaptured = gestureCaptured
                     resetTracking(keepDedicated = false)
-                    return super.dispatchTouchEvent(ev)
+                    return if (wasCaptured) true else super.dispatchTouchEvent(ev)
                 }
 
                 if (gestureCaptured) {
@@ -261,30 +285,30 @@ class GestureOverlayView(
             MotionEvent.ACTION_UP -> {
                 val allReleased = ev.pointerCount <= 1
                 if (multiTouchAborted || overflowAborted) {
+                    val wasCaptured = gestureCaptured
                     if (allReleased) {
                         multiTouchAborted = false
                         overflowAborted = false
                     }
                     resetTracking(keepDedicated = false)
-                    return super.dispatchTouchEvent(ev)
+                    return if (wasCaptured) true else super.dispatchTouchEvent(ev)
                 }
                 val idx = ev.findPointerIndex(activePointerId)
                 if (idx >= 0) {
                     addPoint(ev.getX(idx), ev.getY(idx))
                 }
                 if (overflowAborted) {
+                    val wasCaptured = gestureCaptured
                     overflowAborted = false
                     resetTracking(keepDedicated = false)
-                    return super.dispatchTouchEvent(ev)
+                    return if (wasCaptured) true else super.dispatchTouchEvent(ev)
                 }
                 if (gestureCaptured) {
                     val res = RustBridge.recognizeGesture(pointsDp.toFloatArray())
                     val wasDedicated = dedicatedMode
                     val hadSeenS = seenS
                     resetTracking(keepDedicated = false)
-                    val blockedFallbackClose = hadSeenS &&
-                        (res.action == "close_tab" || res.action == "close_all_tabs")
-                    if (!blockedFallbackClose && res.action != "none" && res.pattern.isNotEmpty()) {
+                    if (!isBlockedFallbackClose(res, hadSeenS) && res.action != "none" && res.pattern.isNotEmpty()) {
                         triggerFlashHud(res.action)
                         onGestureAction(res.action, res.label)
                     } else if (wasDedicated) {
@@ -296,9 +320,7 @@ class GestureOverlayView(
                     val isVerticalOnly = res.pattern.isNotEmpty() && res.pattern.all { it == 'U' || it == 'D' }
                     val canTrigger = (res.pattern == "S" || (res.pattern.length >= 2 && !isVerticalOnly)) &&
                         res.action != "none"
-                    val blockedFallbackClose = seenS &&
-                        (res.action == "close_tab" || res.action == "close_all_tabs")
-                    if (canTrigger && !blockedFallbackClose) {
+                    if (canTrigger && !isBlockedFallbackClose(res, seenS)) {
                         captureGestureAndCancelChild(ev)
                         resetTracking(keepDedicated = false)
                         triggerFlashHud(res.action)
@@ -425,18 +447,18 @@ class GestureOverlayView(
         val cy = height * 0.46f
         val left = cx - boxSize / 2f
         val top = cy - boxSize / 2f
-        val rect = RectF(left, top, left + boxSize, top + boxSize)
+        hudRect.set(left, top, left + boxSize, top + boxSize)
 
         val a235 = (235 * alphaFactor).toInt().coerceIn(0, 255)
         val a255 = (255 * alphaFactor).toInt().coerceIn(0, 255)
         val a70 = (70 * alphaFactor).toInt().coerceIn(0, 255)
 
         hudShadowPaint.alpha = a70
-        val shadowRect = RectF(left + 2f * density, top + 4f * density, left + boxSize + 2f * density, top + boxSize + 4f * density)
-        canvas.drawRoundRect(shadowRect, 4f * density, 4f * density, hudShadowPaint)
+        hudShadowRect.set(left + 2f * density, top + 4f * density, left + boxSize + 2f * density, top + boxSize + 4f * density)
+        canvas.drawRoundRect(hudShadowRect, 4f * density, 4f * density, hudShadowPaint)
 
         hudBoxPaint.alpha = a235
-        canvas.drawRoundRect(rect, 3f * density, 3f * density, hudBoxPaint)
+        canvas.drawRoundRect(hudRect, 3f * density, 3f * density, hudBoxPaint)
 
         iconFillPaint.alpha = a255
         iconStrokePaint.alpha = a255

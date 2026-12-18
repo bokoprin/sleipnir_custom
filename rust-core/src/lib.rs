@@ -7,7 +7,7 @@ pub mod url_utils;
 
 use crate::adblock::AdBlocker;
 use crate::bookmarks::{BookmarkFolder, BookmarkItem, SearchEngine};
-use crate::gesture::{recognize_gesture, GestureAction};
+use crate::gesture::{recognize_gesture, recognize_gesture_with_options, GestureAction};
 use crate::state::{now_unix_secs, BrowserState};
 use crate::sync::{export_backup_json, import_backup_json};
 use crate::url_utils::normalize_input;
@@ -804,31 +804,57 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeRecognizeGest
     _class: JClass<'local>,
     points_flat: JFloatArray<'local>,
 ) -> jstring {
+    recognize_gesture_jni(&mut env, &points_flat, false)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeRecognizeGestureForRecord<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    points_flat: JFloatArray<'local>,
+) -> jstring {
+    recognize_gesture_jni(&mut env, &points_flat, true)
+}
+
+fn recognize_gesture_jni<'local>(
+    env: &mut JNIEnv<'local>,
+    points_flat: &JFloatArray<'local>,
+    force_allow_s: bool,
+) -> jstring {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if env.exception_check().unwrap_or(false) {
             return Err("pending JNI exception".to_string());
         }
-        let len = env.get_array_length(&points_flat).unwrap_or(0).max(0) as usize;
+        let len = env.get_array_length(points_flat).unwrap_or(0).max(0) as usize;
         if len < 4 || len > 1024 || len % 2 != 0 {
             return Ok("{\"pattern\":\"\",\"action\":\"none\",\"label\":\"未割り当て\"}".to_string());
         }
         let mut buf = vec![0.0_f32; len];
-        env.get_float_array_region(&points_flat, 0, &mut buf)
+        env.get_float_array_region(points_flat, 0, &mut buf)
             .map_err(|e| format!("get_float_array_region failed: {e}"))?;
         let lock = ENGINE.get().ok_or_else(|| "Engine not initialized".to_string())?;
         let guard = lock.read().map_err(|_| "lock poisoned".to_string())?;
-        let res = recognize_gesture(
-            &buf,
-            guard.state.settings.gesture_sensitivity,
-            &guard.state.settings.gesture_map,
-        );
+        let res = if force_allow_s {
+            recognize_gesture_with_options(
+                &buf,
+                guard.state.settings.gesture_sensitivity,
+                &guard.state.settings.gesture_map,
+                true,
+            )
+        } else {
+            recognize_gesture(
+                &buf,
+                guard.state.settings.gesture_sensitivity,
+                &guard.state.settings.gesture_map,
+            )
+        };
         serde_json::to_string(&res).map_err(|e| e.to_string())
     }));
 
     match result {
-        Ok(Ok(json)) => to_jstring(&mut env, &json),
+        Ok(Ok(json)) => to_jstring(env, &json),
         _ => to_jstring(
-            &mut env,
+            env,
             "{\"pattern\":\"\",\"action\":\"none\",\"label\":\"未割り当て\"}",
         ),
     }

@@ -738,12 +738,12 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     context = this,
                     getSnapshot = { snapshot },
                     onSetMapping = { pat, act ->
-                        dispatchAndRender("set_gesture_mapping", mapOf("pattern" to pat, "action" to act))
+                        dispatchAndRender("set_gesture_mapping", mapOf("pattern" to pat, "action" to act)).ok
                     },
                     onSetSensitivity = { sens ->
-                        dispatchAndRender("update_settings", mapOf("gesture_sensitivity" to sens))
+                        dispatchAndRender("update_settings", mapOf("gesture_sensitivity" to sens)).ok
                     },
-                    onResetDefaults = { dispatchAndRender("reset_gesture_mappings") },
+                    onResetDefaults = { dispatchAndRender("reset_gesture_mappings").ok },
                 )
             },
             onSelectSearchEngine = { showSearchEnginePicker() },
