@@ -1,0 +1,1055 @@
+package com.shinsuke.sleipnir
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.text.Editable
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.KeyEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.webkit.CookieManager
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+
+class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
+
+    private lateinit var outerLayout: FrameLayout
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var urlBar: LinearLayout
+    private lateinit var bookmarkBtn: TextView
+    private lateinit var urlDisplayBox: LinearLayout
+    private lateinit var titleText: TextView
+    private lateinit var subUrlText: TextView
+    private lateinit var urlEditRow: LinearLayout
+    private lateinit var searchEngineBadge: TextView
+    private lateinit var urlInput: EditText
+    private lateinit var searchIconBtn: TextView
+    private lateinit var reloadBtn: TextView
+    private lateinit var menuBtn: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var findBar: LinearLayout
+    private lateinit var findInput: EditText
+    private lateinit var findCountText: TextView
+    private lateinit var webContainer: FrameLayout
+    private lateinit var gestureOverlay: GestureOverlayView
+    private lateinit var tabBar: TabBarView
+    private lateinit var fullscreenContainer: FrameLayout
+
+    private lateinit var webViewPool: TabWebViewPool
+    private lateinit var snapshot: BrowserSnapshot
+
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingImportReplace: Boolean = false
+    private var lastTabBarBottom: Boolean = true
+    private var isEditingUrl: Boolean = false
+    private var isPageLoading: Boolean = false
+
+    companion object {
+        private const val REQ_FILE_CHOOSER = 1001
+        private const val REQ_EXPORT_BACKUP = 1002
+        private const val REQ_IMPORT_BACKUP = 1003
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val initOut = RustBridge.init(filesDir.absolutePath)
+        snapshot = initOut.snapshot
+
+        buildUi()
+        webViewPool = TabWebViewPool(this, webContainer, this)
+        applySnapshot(reloadActiveTab = true)
+
+        handleIncomingIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            setIntent(intent)
+            handleIncomingIntent(intent)
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW) {
+            val dataUrl = intent.dataString ?: return
+            if (!UrlSecurity.isHttpOrHttps(dataUrl)) {
+                Toast.makeText(this, "安全でないURLスキームは開けません", Toast.LENGTH_SHORT).show()
+                return
+            }
+            val out = RustBridge.dispatch(
+                "open_tab",
+                mapOf("url" to dataUrl, "background" to false, "incognito" to false),
+            )
+            snapshot = out.snapshot
+            applySnapshot(reloadActiveTab = true)
+        }
+    }
+
+    private fun buildUi() {
+        val d = resources.displayMetrics.density
+
+        rootLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        // URL Bar (Sleipnir 2-line style: ☆ | Title + 🔒URL | 🔍 | ↻ | ⋮)
+        urlBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((6 * d).toInt(), (4 * d).toInt(), (4 * d).toInt(), (4 * d).toInt())
+        }
+
+        bookmarkBtn = TextView(this).apply {
+            text = "☆"
+            textSize = 20f
+            setPadding((8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt())
+            setOnClickListener { quickToggleBookmark() }
+        }
+        urlBar.addView(bookmarkBtn)
+
+        urlDisplayBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding((4 * d).toInt(), (2 * d).toInt(), (4 * d).toInt(), (2 * d).toInt())
+            setOnClickListener { enterUrlEditMode() }
+        }
+        titleText = TextView(this).apply {
+            textSize = 14f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setSingleLine(true)
+        }
+        subUrlText = TextView(this).apply {
+            textSize = 11.5f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setSingleLine(true)
+        }
+        urlDisplayBox.addView(titleText)
+        urlDisplayBox.addView(subUrlText)
+        urlBar.addView(urlDisplayBox, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        urlEditRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+
+        searchEngineBadge = TextView(this).apply {
+            text = "G"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setPadding((8 * d).toInt(), (6 * d).toInt(), (8 * d).toInt(), (6 * d).toInt())
+            setOnClickListener { showSearchEnginePicker() }
+        }
+        urlEditRow.addView(searchEngineBadge)
+
+        urlInput = EditText(this).apply {
+            hint = "URL または検索語を入力"
+            textSize = 14f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_GO
+            setPadding((8 * d).toInt(), (6 * d).toInt(), (8 * d).toInt(), (6 * d).toInt())
+            setSelectAllOnFocus(true)
+            setOnFocusChangeListener { _, hasFocus ->
+                if (!hasFocus && isEditingUrl) {
+                    exitUrlEditMode()
+                }
+            }
+            setOnEditorActionListener { _, actionId, event ->
+                if (actionId == EditorInfo.IME_ACTION_GO ||
+                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                ) {
+                    navigateFromInput(text.toString())
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        urlEditRow.addView(urlInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        urlBar.addView(urlEditRow, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+        searchIconBtn = TextView(this).apply {
+            text = "🔍"
+            textSize = 16f
+            setPadding((8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt())
+            setOnClickListener {
+                if (isEditingUrl) {
+                    navigateFromInput(urlInput.text.toString())
+                } else {
+                    enterUrlEditMode()
+                }
+            }
+            setOnLongClickListener {
+                openFindBar()
+                true
+            }
+        }
+        urlBar.addView(searchIconBtn)
+
+        reloadBtn = TextView(this).apply {
+            text = "↻"
+            textSize = 19f
+            setPadding((8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt())
+            setOnClickListener {
+                val wv = webViewPool.getCurrentWebView()
+                if (isPageLoading) wv?.stopLoading() else wv?.reload()
+            }
+        }
+        urlBar.addView(reloadBtn)
+
+        menuBtn = TextView(this).apply {
+            text = "⋮"
+            textSize = 20f
+            setPadding((8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt())
+            setOnClickListener { showMainMenu() }
+        }
+        urlBar.addView(menuBtn)
+
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            visibility = View.GONE
+        }
+
+        // Find in page bar
+        findBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding((8 * d).toInt(), (4 * d).toInt(), (8 * d).toInt(), (4 * d).toInt())
+        }
+        findInput = EditText(this).apply {
+            hint = "ページ内検索"
+            isSingleLine = true
+            textSize = 14f
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    webViewPool.getCurrentWebView()?.findAllAsync(s?.toString() ?: "")
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        findCountText = TextView(this).apply {
+            text = ""
+            textSize = 12f
+            setPadding((6 * d).toInt(), 0, (6 * d).toInt(), 0)
+        }
+        val findPrev = TextView(this).apply {
+            text = "▲"
+            textSize = 15f
+            setPadding((10 * d).toInt(), (4 * d).toInt(), (10 * d).toInt(), (4 * d).toInt())
+            setOnClickListener { webViewPool.getCurrentWebView()?.findNext(false) }
+        }
+        val findNext = TextView(this).apply {
+            text = "▼"
+            textSize = 15f
+            setPadding((10 * d).toInt(), (4 * d).toInt(), (10 * d).toInt(), (4 * d).toInt())
+            setOnClickListener { webViewPool.getCurrentWebView()?.findNext(true) }
+        }
+        val findClose = TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            setPadding((10 * d).toInt(), (4 * d).toInt(), (10 * d).toInt(), (4 * d).toInt())
+            setOnClickListener { closeFindBar() }
+        }
+        findBar.addView(findInput, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        findBar.addView(findCountText)
+        findBar.addView(findPrev)
+        findBar.addView(findNext)
+        findBar.addView(findClose)
+
+        // WebView Container + Gesture Overlay
+        webContainer = FrameLayout(this)
+        gestureOverlay = GestureOverlayView(
+            context = this,
+            canScrollHorizontally = { dir -> webViewPool.canCurrentScrollHorizontally(dir) },
+            onGestureAction = { action, _ -> executeGestureAction(action) },
+        )
+        gestureOverlay.addView(
+            webContainer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+
+        tabBar = TabBarView(this, this)
+
+        lastTabBarBottom = snapshot.settings.tabBarBottom
+        assembleRootChildren(lastTabBarBottom)
+
+        outerLayout = FrameLayout(this)
+        outerLayout.addView(
+            rootLayout,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        fullscreenContainer = FrameLayout(this).apply {
+            visibility = View.GONE
+            setBackgroundColor(Color.BLACK)
+        }
+        outerLayout.addView(
+            fullscreenContainer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        outerLayout.setOnApplyWindowInsetsListener { _, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sys = insets.getInsets(
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout() or
+                        WindowInsets.Type.ime(),
+                )
+                rootLayout.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                rootLayout.setPadding(
+                    insets.systemWindowInsetLeft,
+                    insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight,
+                    insets.systemWindowInsetBottom,
+                )
+            }
+            insets
+        }
+        setContentView(outerLayout)
+        outerLayout.requestApplyInsets()
+    }
+
+    private fun assembleRootChildren(tabBarBottom: Boolean) {
+        val d = resources.displayMetrics.density
+        rootLayout.removeAllViews()
+        rootLayout.addView(urlBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+        rootLayout.addView(progressBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            (2.5f * d).toInt(),
+        ))
+        rootLayout.addView(findBar, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+        if (!tabBarBottom) {
+            rootLayout.addView(tabBar)
+        }
+        rootLayout.addView(gestureOverlay, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            0,
+            1f,
+        ))
+        if (tabBarBottom) {
+            rootLayout.addView(tabBar)
+        }
+    }
+
+    private fun applySnapshot(reloadActiveTab: Boolean) {
+        val st = snapshot.settings
+        if (st.tabBarBottom != lastTabBarBottom) {
+            lastTabBarBottom = st.tabBarBottom
+            assembleRootChildren(lastTabBarBottom)
+        }
+
+        val dark = st.darkMode
+        val barBg = if (dark) Color.parseColor("#2C2C2C") else Color.parseColor("#F1F4F8")
+        val navBg = if (dark) Color.parseColor("#2B2B2B") else Color.parseColor("#D5D8DD")
+        val textCol = if (dark) Color.WHITE else Color.parseColor("#15181E")
+        val hintCol = if (dark) Color.parseColor("#9AA0A6") else Color.parseColor("#6E7785")
+        val inputBg = if (dark) Color.parseColor("#383A3E") else Color.WHITE
+
+        outerLayout.setBackgroundColor(barBg)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+        }
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = barBg
+            window.navigationBarColor = navBg
+        }
+
+        urlBar.setBackgroundColor(barBg)
+        findBar.setBackgroundColor(barBg)
+        titleText.setTextColor(textCol)
+        subUrlText.setTextColor(hintCol)
+        urlInput.setBackgroundColor(inputBg)
+        urlInput.setTextColor(textCol)
+        urlInput.setHintTextColor(hintCol)
+        findInput.setTextColor(textCol)
+        findInput.setHintTextColor(hintCol)
+        searchIconBtn.setTextColor(textCol)
+        reloadBtn.setTextColor(textCol)
+        menuBtn.setTextColor(textCol)
+        searchEngineBadge.setTextColor(if (dark) Color.parseColor("#80D8FF") else Color.parseColor("#0277BD"))
+        searchEngineBadge.text = snapshot.activeSearchEngine()?.name?.take(2) ?: "G"
+
+        gestureOverlay.gestureEnabled = st.gestureEnabled
+
+        webViewPool.setMaxPoolSize(st.maxActiveWebviews)
+        webViewPool.syncWithTabs(snapshot.tabs.map { it.id }.toSet())
+
+        val active = snapshot.activeTab()
+        if (active != null) {
+            if (reloadActiveTab) {
+                webViewPool.showTab(active)
+                val wv = webViewPool.getCurrentWebView()
+                val prog = wv?.progress ?: 100
+                if (prog in 1..99) {
+                    isPageLoading = true
+                    reloadBtn.text = "✕"
+                    progressBar.visibility = View.VISIBLE
+                    progressBar.progress = prog
+                } else {
+                    isPageLoading = false
+                    reloadBtn.text = "↻"
+                    progressBar.visibility = View.GONE
+                }
+            }
+            updateAddressDisplay(active)
+            if (!urlInput.hasFocus()) {
+                urlInput.setText(if (active.url == "about:blank") "" else active.url)
+            }
+            bookmarkBtn.text = if (snapshot.isBookmarked(active.url)) "★" else "☆"
+            bookmarkBtn.setTextColor(
+                if (snapshot.isBookmarked(active.url)) Color.parseColor("#FFD54F") else textCol,
+            )
+        }
+        tabBar.render(snapshot)
+    }
+
+    private fun updateAddressDisplay(tab: TabItem) {
+        titleText.text = tab.title.ifBlank { tab.url }
+        val formatted = formatDisplayUrl(tab.url)
+        subUrlText.text = formatted
+    }
+
+    private fun formatDisplayUrl(url: String): String {
+        if (url.isBlank() || url == "about:blank") return ""
+        return try {
+            val uri = Uri.parse(url)
+            val prefix = if (uri.scheme == "https") "🔒 " else ""
+            val host = uri.host ?: return url
+            val portPart = if (uri.port != -1 && uri.port != 80 && uri.port != 443) ":${uri.port}" else ""
+            val path = uri.encodedPath?.takeIf { it != "/" } ?: ""
+            "$prefix$host$portPart$path"
+        } catch (_: Exception) {
+            url
+        }
+    }
+
+    private fun enterUrlEditMode() {
+        isEditingUrl = true
+        urlDisplayBox.visibility = View.GONE
+        urlEditRow.visibility = View.VISIBLE
+        snapshot.activeTab()?.let {
+            urlInput.setText(if (it.url == "about:blank") "" else it.url)
+        }
+        urlInput.requestFocus()
+        urlInput.selectAll()
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(urlInput, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun exitUrlEditMode() {
+        isEditingUrl = false
+        urlEditRow.visibility = View.GONE
+        urlDisplayBox.visibility = View.VISIBLE
+        hideKeyboard()
+    }
+
+    private fun dispatchAndRender(cmd: String, params: Map<String, Any?> = emptyMap(), reloadTab: Boolean = false): DispatchOutcome {
+        val out = RustBridge.dispatch(cmd, params)
+        snapshot = out.snapshot
+        if (!out.ok && !out.error.isNullOrBlank()) {
+            Toast.makeText(this, out.error, Toast.LENGTH_SHORT).show()
+        }
+        applySnapshot(reloadActiveTab = reloadTab)
+        return out
+    }
+
+    private fun navigateFromInput(raw: String) {
+        val normalized = RustBridge.normalizeInputSafe(raw)
+        if (!UrlSecurity.isSafeWebUrl(normalized)) {
+            Toast.makeText(this, "許可されていないURLです", Toast.LENGTH_SHORT).show()
+            return
+        }
+        urlInput.clearFocus()
+        exitUrlEditMode()
+        webViewPool.loadUrlInCurrent(normalized)
+    }
+
+    private fun hideKeyboard() {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(urlInput.windowToken, 0)
+    }
+
+    private fun executeGestureAction(action: String) {
+        when (action) {
+            "close_tab" -> snapshot.activeTab()?.let { onCloseTab(it.id) }
+            "close_all_tabs" -> {
+                AlertDialog.Builder(this)
+                    .setTitle("すべてのタブを閉じる")
+                    .setMessage("保護タブ以外の現在のグループのタブをすべて閉じますか？")
+                    .setPositiveButton("すべて閉じる") { _, _ ->
+                        val gid = snapshot.activeGroupId
+                        dispatchAndRender("close_all_tabs_in_group", mapOf("group_id" to gid), reloadTab = true)
+                    }
+                    .setNegativeButton("キャンセル", null)
+                    .show()
+            }
+            "restore_closed_tab" -> dispatchAndRender("restore_closed_tab", reloadTab = true)
+            "next_tab" -> switchRelativeTab(1)
+            "prev_tab" -> switchRelativeTab(-1)
+            "go_back" -> {
+                val wv = webViewPool.getCurrentWebView()
+                if (wv != null && wv.canGoBack()) wv.goBack()
+            }
+            "go_forward" -> {
+                val wv = webViewPool.getCurrentWebView()
+                if (wv != null && wv.canGoForward()) wv.goForward()
+            }
+            "reload" -> webViewPool.getCurrentWebView()?.reload()
+            "scroll_top" -> webViewPool.getCurrentWebView()?.scrollTo(0, 0)
+            "scroll_bottom" -> webViewPool.getCurrentWebView()?.pageDown(true)
+            "new_tab" -> onNewTab()
+            "show_tab_list" -> showTabListDialog()
+            "toggle_desktop_mode" -> {
+                snapshot.activeTab()?.let { tab ->
+                    val out = dispatchAndRender("toggle_desktop_mode", mapOf("tab_id" to tab.id))
+                    out.snapshot.activeTab()?.let { updated ->
+                        webViewPool.applyDesktopMode(updated, reload = true)
+                        Toast.makeText(
+                            this,
+                            if (updated.desktopMode) "PC版表示 ON" else "モバイル版表示",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            }
+            "find_in_page" -> openFindBar()
+            "focus_search" -> enterUrlEditMode()
+        }
+    }
+
+    private fun openFindBar() {
+        findBar.visibility = View.VISIBLE
+        findInput.requestFocus()
+        webViewPool.getCurrentWebView()?.setFindListener { activeMatchOrdinal, numberOfMatches, _ ->
+            findCountText.text = if (numberOfMatches > 0) "${activeMatchOrdinal + 1}/$numberOfMatches" else "0/0"
+        }
+    }
+
+    private fun closeFindBar() {
+        findBar.visibility = View.GONE
+        findInput.setText("")
+        findCountText.text = ""
+        webViewPool.getCurrentWebView()?.apply {
+            clearMatches()
+            setFindListener(null)
+        }
+        hideKeyboard()
+    }
+
+    private fun quickToggleBookmark() {
+        val active = snapshot.activeTab() ?: return
+        val existing = snapshot.bookmarks.firstOrNull { it.url == active.url }
+        if (existing != null) {
+            dispatchAndRender("remove_bookmark", mapOf("id" to existing.id))
+            Toast.makeText(this, "ブックマークを削除しました", Toast.LENGTH_SHORT).show()
+        } else {
+            dispatchAndRender(
+                "add_bookmark",
+                mapOf("title" to active.title, "url" to active.url, "folder_id" to 1L),
+            )
+            Toast.makeText(this, "ブックマークに追加しました", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun showMainMenu() {
+        val active = snapshot.activeTab()
+        val items = arrayOf(
+            "新しいタブ",
+            "シークレットタブ",
+            "タブ一覧・グループ (${snapshot.tabs.size})",
+            "閉じたタブを復元 (${snapshot.closedTabs.size})",
+            "ブックマーク (${snapshot.bookmarks.size})",
+            "履歴",
+            "ページ内検索",
+            if (active?.desktopMode == true) "モバイル版表示に切替" else "PC版表示に切替",
+            "再読み込み",
+            "設定・移行バックアップ",
+        )
+        AlertDialog.Builder(this)
+            .setItems(items) { _, w ->
+                when (w) {
+                    0 -> onNewTab()
+                    1 -> {
+                        dispatchAndRender(
+                            "open_tab",
+                            mapOf("url" to snapshot.settings.homepage_url(), "incognito" to true),
+                            reloadTab = true,
+                        )
+                    }
+                    2 -> showTabListDialog()
+                    3 -> dispatchAndRender("restore_closed_tab", reloadTab = true)
+                    4 -> {
+                        val cur = snapshot.activeTab()
+                        BrowserDialogs.showBookmarksDialog(
+                            context = this,
+                            snapshot = snapshot,
+                            currentTitle = cur?.title ?: "",
+                            currentUrl = cur?.url ?: "",
+                            onOpenUrl = { url, bg ->
+                                if (!UrlSecurity.isSafeWebUrl(url)) {
+                                    Toast.makeText(this, "安全でないURLです", Toast.LENGTH_SHORT).show()
+                                } else if (bg) {
+                                    val incog = snapshot.activeTab()?.isIncognito ?: false
+                                    onOpenNewTabRequested(url, background = true, incognito = incog)
+                                } else {
+                                    webViewPool.loadUrlInCurrent(url)
+                                }
+                            },
+                            onAddBookmark = { title, url, fid ->
+                                dispatchAndRender("add_bookmark", mapOf("title" to title, "url" to url, "folder_id" to fid))
+                            },
+                            onRemoveBookmark = { id ->
+                                dispatchAndRender("remove_bookmark", mapOf("id" to id))
+                            },
+                            onCreateFolder = { name ->
+                                dispatchAndRender("create_bookmark_folder", mapOf("name" to name))
+                            },
+                        )
+                    }
+                    5 -> {
+                        val history = RustBridge.fetchHistory()
+                        BrowserDialogs.showHistoryDialog(
+                            context = this,
+                            history = history,
+                            onOpenUrl = { url ->
+                                if (UrlSecurity.isSafeWebUrl(url)) {
+                                    webViewPool.loadUrlInCurrent(url)
+                                }
+                            },
+                            onClearHistory = { dispatchAndRender("clear_history") },
+                        )
+                    }
+                    6 -> openFindBar()
+                    7 -> executeGestureAction("toggle_desktop_mode")
+                    8 -> webViewPool.getCurrentWebView()?.reload()
+                    9 -> showSettings()
+                }
+            }
+            .show()
+    }
+
+    private fun AppSettingsState.homepage_url(): String = homepageUrl.ifBlank { "https://www.google.com/" }
+
+    private fun showTabListDialog() {
+        BrowserDialogs.showTabManagerDialog(
+            context = this,
+            snapshot = snapshot,
+            onSelectTab = { tid -> onSelectTab(tid) },
+            onCloseTab = { tid -> onCloseTab(tid) },
+            onRestoreClosed = { dispatchAndRender("restore_closed_tab", reloadTab = true) },
+            onNewIncognito = {
+                dispatchAndRender(
+                    "open_tab",
+                    mapOf("url" to snapshot.settings.homepage_url(), "incognito" to true),
+                    reloadTab = true,
+                )
+            },
+            onCloseAllInGroup = { gid ->
+                dispatchAndRender("close_all_tabs_in_group", mapOf("group_id" to gid), reloadTab = true)
+            },
+            onManageGroups = { onShowGroupDialog() },
+        )
+    }
+
+    private fun showSearchEnginePicker() {
+        BrowserDialogs.showSearchEngineDialog(
+            context = this,
+            snapshot = snapshot,
+            onSelect = { id -> dispatchAndRender("update_settings", mapOf("default_search_engine_id" to id)) },
+            onAddCustom = { id, name, tmpl ->
+                dispatchAndRender("add_search_engine", mapOf("id" to id, "name" to name, "template_url" to tmpl))
+            },
+        )
+    }
+
+    private fun showSettings() {
+        val currentHost = try {
+            Uri.parse(snapshot.activeTab()?.url ?: "").host?.lowercase() ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        BrowserDialogs.showSettingsDialog(
+            context = this,
+            snapshot = snapshot,
+            currentHost = currentHost,
+            onDispatch = { cmd, params -> dispatchAndRender(cmd, params) },
+            onClearBrowserCache = {
+                webViewPool.getCurrentWebView()?.clearCache(true)
+                CookieManager.getInstance().removeAllCookies(null)
+                WebStorage.getInstance().deleteAllData()
+            },
+            onExportBackup = { startExportBackup() },
+            onImportBackup = { replace -> startImportBackup(replace) },
+            onEditGestures = {
+                BrowserDialogs.showGestureConfigDialog(
+                    context = this,
+                    snapshot = snapshot,
+                    onSetMapping = { pat, act ->
+                        dispatchAndRender("set_gesture_mapping", mapOf("pattern" to pat, "action" to act))
+                    },
+                    onResetDefaults = { dispatchAndRender("reset_gesture_mappings") },
+                )
+            },
+            onSelectSearchEngine = { showSearchEnginePicker() },
+        )
+    }
+
+    private fun startExportBackup() {
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/json"
+            putExtra(Intent.EXTRA_TITLE, "sleipnir_lite_backup.json")
+        }
+        startActivityForResult(intent, REQ_EXPORT_BACKUP)
+    }
+
+    private fun startImportBackup(replace: Boolean) {
+        pendingImportReplace = replace
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, REQ_IMPORT_BACKUP)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE_CHOOSER) {
+            val cb = fileUploadCallback ?: return
+            fileUploadCallback = null
+            val uris = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            cb.onReceiveValue(uris)
+            return
+        }
+        if (resultCode != RESULT_OK || data?.data == null) return
+        val uri = data.data ?: return
+
+        if (requestCode == REQ_EXPORT_BACKUP) {
+            try {
+                val out = RustBridge.dispatch("export_backup")
+                val json = out.data?.optString("backup_json", "") ?: ""
+                if (json.isEmpty()) {
+                    Toast.makeText(this, "バックアップ生成に失敗しました", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                val stream = contentResolver.openOutputStream(uri)
+                if (stream == null) {
+                    Toast.makeText(this, "出力先を開けませんでした", Toast.LENGTH_SHORT).show()
+                    return
+                }
+                stream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                Toast.makeText(this, "バックアップを書き出しました", Toast.LENGTH_SHORT).show()
+            } catch (e: Exception) {
+                Toast.makeText(this, "書き出しエラー: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        } else if (requestCode == REQ_IMPORT_BACKUP) {
+            try {
+                val maxBytes = 10 * 1024 * 1024
+                val json = contentResolver.openInputStream(uri)?.use { input ->
+                    val bytes = input.readNBytes(maxBytes + 1)
+                    if (bytes.size > maxBytes) {
+                        Toast.makeText(this, "ファイルが大きすぎます (上限10MB)", Toast.LENGTH_LONG).show()
+                        return
+                    }
+                    String(bytes, Charsets.UTF_8)
+                }
+                if (!json.isNullOrBlank()) {
+                    val out = RustBridge.dispatch(
+                        "import_backup",
+                        mapOf("json" to json, "replace" to pendingImportReplace),
+                    )
+                    if (out.ok) {
+                        if (pendingImportReplace) {
+                            webViewPool.evictAll()
+                        }
+                        snapshot = out.snapshot
+                        applySnapshot(reloadActiveTab = true)
+                        val b = out.data?.optInt("bookmarks_imported", 0) ?: 0
+                        val t = out.data?.optInt("tabs_imported", 0) ?: 0
+                        Toast.makeText(this, "復元完了: ブックマーク $b 件 / タブ $t 件", Toast.LENGTH_LONG).show()
+                    } else if (!out.error.isNullOrBlank()) {
+                        Toast.makeText(this, out.error, Toast.LENGTH_LONG).show()
+                    }
+                }
+            } catch (e: Exception) {
+                Toast.makeText(this, "読み込みエラー: ${e.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    // TabBarCallbacks
+    override fun onSelectTab(tabId: Long) {
+        if (findBar.visibility == View.VISIBLE) closeFindBar()
+        snapshot.activeTab()?.let { webViewPool.captureThumbnail(it.id) }
+        urlInput.clearFocus()
+        webViewPool.saveScrollPositions()
+        dispatchAndRender("select_tab", mapOf("tab_id" to tabId), reloadTab = true)
+    }
+
+    override fun onCloseTab(tabId: Long) {
+        val out = RustBridge.dispatch("close_tab", mapOf("tab_id" to tabId, "force" to false))
+        val closed = out.data?.optBoolean("closed", false) ?: false
+        snapshot = out.snapshot
+        if (closed) {
+            webViewPool.evictTab(tabId)
+        } else {
+            Toast.makeText(this, "保護タブは閉じられません", Toast.LENGTH_SHORT).show()
+        }
+        applySnapshot(reloadActiveTab = true)
+    }
+
+    override fun onTabLongPress(tab: TabItem) {
+        BrowserDialogs.showTabLongPressMenu(
+            context = this,
+            tab = tab,
+            groups = snapshot.groups,
+            onToggleProtect = { id -> dispatchAndRender("toggle_protect_tab", mapOf("tab_id" to id)) },
+            onToggleDesktop = { id ->
+                val out = dispatchAndRender("toggle_desktop_mode", mapOf("tab_id" to id))
+                out.snapshot.tabs.firstOrNull { it.id == id }?.let { webViewPool.applyDesktopMode(it, true) }
+            },
+            onDuplicate = { id -> dispatchAndRender("duplicate_tab", mapOf("tab_id" to id), reloadTab = true) },
+            onMoveGroup = { tid, gid ->
+                dispatchAndRender("move_tab_to_group", mapOf("tab_id" to tid, "target_group_id" to gid), reloadTab = true)
+            },
+            onCloseOthers = { id ->
+                dispatchAndRender("close_other_tabs", mapOf("keep_tab_id" to id), reloadTab = true)
+            },
+            onCloseForce = { id ->
+                webViewPool.evictTab(id)
+                dispatchAndRender("close_tab", mapOf("tab_id" to id, "force" to true), reloadTab = true)
+            },
+        )
+    }
+
+    override fun onNewTab() {
+        dispatchAndRender(
+            "open_tab",
+            mapOf("url" to snapshot.settings.homepage_url(), "background" to false, "incognito" to false),
+            reloadTab = true,
+        )
+    }
+
+    override fun onShowGroupDialog() {
+        BrowserDialogs.showGroupManagerDialog(
+            context = this,
+            snapshot = snapshot,
+            onSelectGroup = { gid -> dispatchAndRender("select_group", mapOf("group_id" to gid), reloadTab = true) },
+            onCreateGroup = { name, color ->
+                dispatchAndRender("create_group", mapOf("name" to name, "color_hex" to color), reloadTab = true)
+            },
+            onRenameGroup = { gid, name -> dispatchAndRender("rename_group", mapOf("group_id" to gid, "name" to name)) },
+            onDeleteGroup = { gid -> dispatchAndRender("delete_group", mapOf("group_id" to gid), reloadTab = true) },
+        )
+    }
+
+    private fun switchRelativeTab(delta: Int) {
+        if (findBar.visibility == View.VISIBLE) closeFindBar()
+        snapshot.activeTab()?.let { webViewPool.captureThumbnail(it.id) }
+        exitUrlEditMode()
+        webViewPool.saveScrollPositions()
+        dispatchAndRender("switch_relative_tab", mapOf("delta" to delta), reloadTab = true)
+    }
+
+    override fun onEnterGestureMode() {
+        gestureOverlay.enterDedicatedGestureMode()
+    }
+
+    override fun getTabThumbnail(tabId: Long): Bitmap? = webViewPool.getThumbnail(tabId)
+
+    // WebViewHostCallbacks
+    override fun onPageProgress(tabId: Long, progress: Int) {
+        if (snapshot.activeTab()?.id != tabId) return
+        if (progress in 1..99) {
+            isPageLoading = true
+            reloadBtn.text = "✕"
+            progressBar.visibility = View.VISIBLE
+            progressBar.progress = progress
+        } else {
+            isPageLoading = false
+            reloadBtn.text = "↻"
+            progressBar.visibility = View.GONE
+        }
+    }
+
+    override fun onPageStarted(tabId: Long, url: String) {
+        RustBridge.dispatchLite(
+            "update_tab_meta",
+            mapOf("tab_id" to tabId, "url" to url, "record_history" to false),
+        )
+        snapshot = snapshot.copy(
+            tabs = snapshot.tabs.map { if (it.id == tabId) it.copy(url = url) else it },
+        )
+        if (snapshot.activeTab()?.id == tabId) {
+            snapshot.activeTab()?.let { updateAddressDisplay(it) }
+            if (!urlInput.hasFocus()) {
+                urlInput.setText(url)
+            }
+        }
+        tabBar.render(snapshot)
+    }
+
+    override fun onPageFinished(tabId: Long, url: String, title: String) {
+        val out = RustBridge.dispatch(
+            "update_tab_meta",
+            mapOf("tab_id" to tabId, "url" to url, "title" to title, "record_history" to true),
+        )
+        snapshot = out.snapshot
+        webViewPool.captureThumbnail(tabId)
+        applySnapshot(reloadActiveTab = false)
+    }
+
+    override fun onTitleReceived(tabId: Long, title: String) {
+        RustBridge.dispatchLite(
+            "update_tab_meta",
+            mapOf("tab_id" to tabId, "title" to title, "record_history" to false),
+        )
+        snapshot = snapshot.copy(
+            tabs = snapshot.tabs.map { if (it.id == tabId) it.copy(title = title) else it },
+        )
+        if (snapshot.activeTab()?.id == tabId) {
+            snapshot.activeTab()?.let { updateAddressDisplay(it) }
+        }
+        tabBar.render(snapshot)
+    }
+
+    override fun onOpenNewTabRequested(url: String, background: Boolean, incognito: Boolean) {
+        if (!UrlSecurity.isSafeWebUrl(url)) return
+        val out = dispatchAndRender(
+            "open_tab",
+            mapOf("url" to url, "background" to background, "incognito" to incognito),
+            reloadTab = !background,
+        )
+        if (background) {
+            val newTabId = out.data?.optLong("tab_id", -1L) ?: -1L
+            out.snapshot.tabs.firstOrNull { it.id == newTabId }?.let { newTab ->
+                webViewPool.preloadBackgroundTab(newTab)
+            }
+        }
+    }
+
+    override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+        fullscreenContainer.removeAllViews()
+        fullscreenContainer.addView(view)
+        fullscreenContainer.visibility = View.VISIBLE
+        customViewCallback = callback
+    }
+
+    override fun onHideCustomView() {
+        fullscreenContainer.visibility = View.GONE
+        fullscreenContainer.removeAllViews()
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+    }
+
+    override fun onShowFileChooser(
+        filePathCallback: ValueCallback<Array<Uri>>,
+        fileChooserParams: WebChromeClient.FileChooserParams,
+    ): Boolean {
+        fileUploadCallback?.onReceiveValue(null)
+        fileUploadCallback = filePathCallback
+        return try {
+            startActivityForResult(fileChooserParams.createIntent(), REQ_FILE_CHOOSER)
+            true
+        } catch (_: Exception) {
+            fileUploadCallback = null
+            false
+        }
+    }
+
+    override fun isHoldAndGoEnabled(): Boolean = snapshot.settings.holdAndGoEnabled
+
+    override fun getCurrentTab(tabId: Long): TabItem? = snapshot.tabs.firstOrNull { it.id == tabId }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (gestureOverlay.isDedicatedMode()) {
+            gestureOverlay.exitDedicatedGestureMode()
+            return
+        }
+        if (isEditingUrl) {
+            exitUrlEditMode()
+            return
+        }
+        if (fullscreenContainer.visibility == View.VISIBLE) {
+            onHideCustomView()
+            return
+        }
+        if (findBar.visibility == View.VISIBLE) {
+            closeFindBar()
+            return
+        }
+        val wv = webViewPool.getCurrentWebView()
+        if (wv != null && wv.canGoBack()) {
+            wv.goBack()
+            return
+        }
+        super.onBackPressed()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        webViewPool.onResumeActive()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        webViewPool.onPauseAll()
+        webViewPool.saveScrollPositions()
+        RustBridge.dispatchLite("save_state")
+    }
+
+    override fun onDestroy() {
+        fileUploadCallback?.onReceiveValue(null)
+        fileUploadCallback = null
+        customViewCallback?.onCustomViewHidden()
+        customViewCallback = null
+        webViewPool.evictAll()
+        super.onDestroy()
+    }
+}
