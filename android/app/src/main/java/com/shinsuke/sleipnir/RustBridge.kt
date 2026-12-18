@@ -67,6 +67,7 @@ data class AppSettingsState(
     val defaultSearchEngineId: String,
     val homepageUrl: String,
     val gestureMap: Map<String, String>,
+    val gestureToggles: Map<String, Boolean>,
 )
 
 data class BrowserSnapshot(
@@ -120,6 +121,7 @@ data class BrowserSnapshot(
                 defaultSearchEngineId = "google",
                 homepageUrl = "https://www.google.com/",
                 gestureMap = emptyMap(),
+                gestureToggles = emptyMap(),
             ),
             adblockCustomDomains = emptyList(),
             adblockWhitelist = emptyList(),
@@ -165,6 +167,13 @@ object RustBridge {
     external fun nativeRecognizeGesture(pointsFlat: FloatArray): String?
 
     @JvmStatic
+    external fun nativeRecognizeGestureWithBounds(
+        pointsFlat: FloatArray,
+        viewWDp: Float,
+        viewHDp: Float,
+    ): String?
+
+    @JvmStatic
     external fun nativeRecognizeGestureForRecord(pointsFlat: FloatArray): String?
 
     @JvmStatic
@@ -197,6 +206,10 @@ object RustBridge {
 
     fun recognizeGesture(pointsFlat: FloatArray): GestureRecognitionResult {
         return parseGestureResult(nativeRecognizeGesture(pointsFlat))
+    }
+
+    fun recognizeGesture(pointsFlat: FloatArray, viewWDp: Float, viewHDp: Float): GestureRecognitionResult {
+        return parseGestureResult(nativeRecognizeGestureWithBounds(pointsFlat, viewWDp, viewHDp))
     }
 
     fun recognizeGestureForRecord(pointsFlat: FloatArray): GestureRecognitionResult {
@@ -387,6 +400,13 @@ object RustBridge {
             val k = keys.next()
             gMap[k] = mapObj.optString(k, "none")
         }
+        val toggleObj = o.optJSONObject("gesture_toggles") ?: JSONObject()
+        val gToggles = mutableMapOf<String, Boolean>()
+        val tKeys = toggleObj.keys()
+        while (tKeys.hasNext()) {
+            val k = tKeys.next()
+            gToggles[k] = toggleObj.optBoolean(k, true)
+        }
         return AppSettingsState(
             adblockEnabled = o.optBoolean("adblock_enabled", true),
             holdAndGoEnabled = o.optBoolean("hold_and_go_enabled", true),
@@ -399,6 +419,7 @@ object RustBridge {
             defaultSearchEngineId = o.optString("default_search_engine_id", "google"),
             homepageUrl = o.optString("homepage_url", "https://www.google.com/"),
             gestureMap = gMap,
+            gestureToggles = gToggles,
         )
     }
 

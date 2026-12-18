@@ -2,7 +2,7 @@ use crate::bookmarks::{
     default_bookmark_folders, default_search_engines, record_history_entry, BookmarkFolder,
     BookmarkItem, HistoryEntry, SearchEngine,
 };
-use crate::gesture::{default_gesture_map, GestureAction};
+use crate::gesture::{default_gesture_map, default_gesture_toggles, GestureAction, GESTURE_TOGGLE_KEYS};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -61,6 +61,8 @@ pub struct AppSettings {
     pub default_search_engine_id: String,
     pub homepage_url: String,
     pub gesture_map: HashMap<String, GestureAction>,
+    #[serde(default = "default_gesture_toggles")]
+    pub gesture_toggles: HashMap<String, bool>,
 }
 
 impl Default for AppSettings {
@@ -77,6 +79,7 @@ impl Default for AppSettings {
             default_search_engine_id: "google".to_string(),
             homepage_url: "https://www.google.com/".to_string(),
             gesture_map: default_gesture_map(),
+            gesture_toggles: default_gesture_toggles(),
         }
     }
 }
@@ -269,10 +272,12 @@ impl BrowserState {
         }
         self.settings.max_active_webviews = self.settings.max_active_webviews.clamp(2, 8);
         self.settings.gesture_sensitivity = self.settings.gesture_sensitivity.clamp(0.4, 2.5);
-        self.settings
-            .gesture_map
-            .entry("S".to_string())
-            .or_insert(GestureAction::FocusSearch);
+        for (pat, act) in default_gesture_map() {
+            self.settings.gesture_map.entry(pat).or_insert(act);
+        }
+        for &k in GESTURE_TOGGLE_KEYS {
+            self.settings.gesture_toggles.entry(k.to_string()).or_insert(true);
+        }
     }
 
     pub fn active_tab(&self) -> Option<&Tab> {

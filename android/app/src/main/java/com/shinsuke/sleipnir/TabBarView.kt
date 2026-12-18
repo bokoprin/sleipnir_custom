@@ -169,6 +169,8 @@ class TabBarView(
         private var activePointerId = MotionEvent.INVALID_POINTER_ID
         private var downRawX = 0f
         private var downRawY = 0f
+        private var minRawY = 0f
+        private var maxRawXAfterTop = 0f
         private val longPressRunnable = Runnable {
             if (touchMode == TouchMode.WAIT_SLOP) {
                 touchMode = TouchMode.LONG_PRESSED
@@ -253,6 +255,8 @@ class TabBarView(
                     activePointerId = ev.getPointerId(0)
                     downRawX = ev.rawX
                     downRawY = ev.rawY
+                    minRawY = downRawY
+                    maxRawXAfterTop = downRawX
                     touchMode = TouchMode.WAIT_SLOP
                     postDelayed(longPressRunnable, ViewConfiguration.getLongPressTimeout().toLong())
                     return true
@@ -284,6 +288,12 @@ class TabBarView(
                         }
                     }
                     if (touchMode == TouchMode.VERTICAL_DRAG) {
+                        if (ev.rawY < minRawY) {
+                            minRawY = ev.rawY
+                            maxRawXAfterTop = ev.rawX
+                        } else if (ev.rawX > maxRawXAfterTop) {
+                            maxRawXAfterTop = ev.rawX
+                        }
                         if (dy > 0) {
                             wipeOverlay.visibility = View.VISIBLE
                             wipeOverlay.setProgress((dy / flickThresholdPx).coerceIn(0f, 1f))
@@ -297,12 +307,17 @@ class TabBarView(
                     removeCallbacks(longPressRunnable)
                     val dx = ev.rawX - downRawX
                     val dy = ev.rawY - downRawY
+                    val upTravel = downRawY - minRawY
+                    val rightAfterUp = maxRawXAfterTop - downRawX
                     wipeOverlay.visibility = View.GONE
                     val mode = touchMode
                     touchMode = TouchMode.IDLE
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     if (mode == TouchMode.VERTICAL_DRAG) {
-                        if (dy > flickThresholdPx && abs(dy) > abs(dx) * 1.4f) {
+                        if (upTravel > flickThresholdPx && rightAfterUp > flickThresholdPx) {
+                            // Sleipnir tab card up->right flick -> New Tab
+                            callbacks.onNewTab()
+                        } else if (dy > flickThresholdPx && abs(dy) > abs(dx) * 1.4f) {
                             callbacks.onCloseTab(tab.id)
                         } else if (dy < -flickThresholdPx && abs(dy) > abs(dx) * 1.4f) {
                             callbacks.onShowGroupDialog()

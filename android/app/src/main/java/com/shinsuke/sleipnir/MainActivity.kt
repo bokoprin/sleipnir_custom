@@ -64,6 +64,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     private var lastTabBarBottom: Boolean = true
     private var isEditingUrl: Boolean = false
     private var isPageLoading: Boolean = false
+    private var browserFullscreenMode: Boolean = false
 
     companion object {
         private const val REQ_FILE_CHOOSER = 1001
@@ -418,6 +419,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         searchEngineBadge.text = snapshot.activeSearchEngine()?.name?.take(2) ?: "G"
 
         gestureOverlay.gestureEnabled = st.gestureEnabled
+        gestureOverlay.gestureToggles = st.gestureToggles
 
         webViewPool.setMaxPoolSize(st.maxActiveWebviews)
         webViewPool.syncWithTabs(snapshot.tabs.map { it.id }.toSet())
@@ -548,6 +550,14 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                 if (wv != null && wv.canGoForward()) wv.goForward()
             }
             "reload" -> webViewPool.getCurrentWebView()?.reload()
+            "reload_group" -> {
+                val ids = snapshot.tabsInActiveGroup().map { it.id }.toSet()
+                webViewPool.reloadTabs(ids)
+                Toast.makeText(this, "グループ内のタブを更新しました", Toast.LENGTH_SHORT).show()
+            }
+            "open_bookmarks" -> openBookmarksDialog()
+            "enter_fullscreen" -> setBrowserFullscreen(true)
+            "exit_fullscreen" -> setBrowserFullscreen(false)
             "scroll_top" -> webViewPool.getCurrentWebView()?.scrollTo(0, 0)
             "scroll_bottom" -> webViewPool.getCurrentWebView()?.pageDown(true)
             "new_tab" -> onNewTab()
@@ -568,6 +578,67 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             "find_in_page" -> openFindBar()
             "focus_search" -> enterUrlEditMode()
         }
+    }
+
+    private fun setBrowserFullscreen(enabled: Boolean) {
+        if (browserFullscreenMode == enabled) return
+        browserFullscreenMode = enabled
+        if (enabled) {
+            if (isEditingUrl) exitUrlEditMode()
+            if (findBar.visibility == View.VISIBLE) closeFindBar()
+            urlBar.visibility = View.GONE
+            tabBar.visibility = View.GONE
+            progressBar.visibility = View.GONE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.apply {
+                    hide(WindowInsets.Type.systemBars())
+                    systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            }
+            val host = snapshot.activeTab()?.url?.let {
+                try { Uri.parse(it).host } catch (_: Exception) { null }
+            } ?: ""
+            Toast.makeText(
+                this,
+                "${if (host.isNotEmpty()) "$host - " else ""}全画面表示（右上角から斜めスワイプまたは戻るで解除）",
+                Toast.LENGTH_SHORT,
+            ).show()
+        } else {
+            urlBar.visibility = View.VISIBLE
+            tabBar.visibility = View.VISIBLE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.insetsController?.show(WindowInsets.Type.systemBars())
+            }
+        }
+    }
+
+    private fun openBookmarksDialog() {
+        val cur = snapshot.activeTab()
+        BrowserDialogs.showBookmarksDialog(
+            context = this,
+            snapshot = snapshot,
+            currentTitle = cur?.title ?: "",
+            currentUrl = cur?.url ?: "",
+            onOpenUrl = { url, bg ->
+                if (!UrlSecurity.isSafeWebUrl(url)) {
+                    Toast.makeText(this, "安全でないURLです", Toast.LENGTH_SHORT).show()
+                } else if (bg) {
+                    val incog = snapshot.activeTab()?.isIncognito ?: false
+                    onOpenNewTabRequested(url, background = true, incognito = incog)
+                } else {
+                    webViewPool.loadUrlInCurrent(url)
+                }
+            },
+            onAddBookmark = { title, url, fid ->
+                dispatchAndRender("add_bookmark", mapOf("title" to title, "url" to url, "folder_id" to fid))
+            },
+            onRemoveBookmark = { id ->
+                dispatchAndRender("remove_bookmark", mapOf("id" to id))
+            },
+            onCreateFolder = { name ->
+                dispatchAndRender("create_bookmark_folder", mapOf("name" to name))
+            },
+        )
     }
 
     private fun openFindBar() {
@@ -615,6 +686,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             "履歴",
             "ページ内検索",
             if (active?.desktopMode == true) "モバイル版表示に切替" else "PC版表示に切替",
+            "ジェスチャ設定",
             "再読み込み",
             "設定・移行バックアップ",
         )
@@ -631,34 +703,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     }
                     2 -> showTabListDialog()
                     3 -> dispatchAndRender("restore_closed_tab", reloadTab = true)
-                    4 -> {
-                        val cur = snapshot.activeTab()
-                        BrowserDialogs.showBookmarksDialog(
-                            context = this,
-                            snapshot = snapshot,
-                            currentTitle = cur?.title ?: "",
-                            currentUrl = cur?.url ?: "",
-                            onOpenUrl = { url, bg ->
-                                if (!UrlSecurity.isSafeWebUrl(url)) {
-                                    Toast.makeText(this, "安全でないURLです", Toast.LENGTH_SHORT).show()
-                                } else if (bg) {
-                                    val incog = snapshot.activeTab()?.isIncognito ?: false
-                                    onOpenNewTabRequested(url, background = true, incognito = incog)
-                                } else {
-                                    webViewPool.loadUrlInCurrent(url)
-                                }
-                            },
-                            onAddBookmark = { title, url, fid ->
-                                dispatchAndRender("add_bookmark", mapOf("title" to title, "url" to url, "folder_id" to fid))
-                            },
-                            onRemoveBookmark = { id ->
-                                dispatchAndRender("remove_bookmark", mapOf("id" to id))
-                            },
-                            onCreateFolder = { name ->
-                                dispatchAndRender("create_bookmark_folder", mapOf("name" to name))
-                            },
-                        )
-                    }
+                    4 -> openBookmarksDialog()
                     5 -> {
                         val history = RustBridge.fetchHistory()
                         BrowserDialogs.showHistoryDialog(
@@ -674,8 +719,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     }
                     6 -> openFindBar()
                     7 -> executeGestureAction("toggle_desktop_mode")
-                    8 -> webViewPool.getCurrentWebView()?.reload()
-                    9 -> showSettings()
+                    8 -> openGestureConfigScreen()
+                    9 -> webViewPool.getCurrentWebView()?.reload()
+                    10 -> showSettings()
                 }
             }
             .show()
@@ -733,20 +779,25 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             },
             onExportBackup = { startExportBackup() },
             onImportBackup = { replace -> startImportBackup(replace) },
-            onEditGestures = {
-                BrowserDialogs.showGestureConfigDialog(
-                    context = this,
-                    getSnapshot = { snapshot },
-                    onSetMapping = { pat, act ->
-                        dispatchAndRender("set_gesture_mapping", mapOf("pattern" to pat, "action" to act)).ok
-                    },
-                    onSetSensitivity = { sens ->
-                        dispatchAndRender("update_settings", mapOf("gesture_sensitivity" to sens)).ok
-                    },
-                    onResetDefaults = { dispatchAndRender("reset_gesture_mappings").ok },
-                )
-            },
+            onEditGestures = { openGestureConfigScreen() },
             onSelectSearchEngine = { showSearchEnginePicker() },
+        )
+    }
+
+    private fun openGestureConfigScreen() {
+        BrowserDialogs.showGestureConfigDialog(
+            context = this,
+            getSnapshot = { snapshot },
+            onSetToggle = { key, enabled ->
+                dispatchAndRender("set_gesture_toggle", mapOf("key" to key, "enabled" to enabled)).ok
+            },
+            onSetMapping = { pat, act ->
+                dispatchAndRender("set_gesture_mapping", mapOf("pattern" to pat, "action" to act)).ok
+            },
+            onSetSensitivity = { sens ->
+                dispatchAndRender("update_settings", mapOf("gesture_sensitivity" to sens)).ok
+            },
+            onResetDefaults = { dispatchAndRender("reset_gesture_mappings").ok },
         )
     }
 
@@ -1037,6 +1088,10 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     override fun onBackPressed() {
         if (fullscreenContainer.visibility == View.VISIBLE) {
             onHideCustomView()
+            return
+        }
+        if (browserFullscreenMode) {
+            setBrowserFullscreen(false)
             return
         }
         if (gestureOverlay.isDedicatedMode()) {

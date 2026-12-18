@@ -29,6 +29,7 @@ class GestureOverlayView(
                 resetTracking(keepDedicated = false)
             }
         }
+    var gestureToggles: Map<String, Boolean> = emptyMap()
 
     private val density = resources.displayMetrics.density
     private val scaledDensity = resources.displayMetrics.scaledDensity
@@ -55,6 +56,25 @@ class GestureOverlayView(
     private var currentPattern = ""
     private var currentAction = "none"
     private var currentLabel = ""
+
+    // Edge continuous tab switching state
+    private var continuousDir = 0 // 1 = next_tab (started right edge, swiped left), -1 = prev_tab
+    private var continuousFiredOnce = false
+    private val continuousHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val continuousRunnable = object : Runnable {
+        override fun run() {
+            if (!gestureCaptured || continuousDir == 0) return
+            val act = if (continuousDir > 0) "next_tab" else "prev_tab"
+            val lbl = if (continuousDir > 0) "次のタブ" else "前のタブ"
+            continuousFiredOnce = true
+            currentAction = act
+            currentLabel = lbl
+            currentPattern = if (continuousDir > 0) "L" else "R"
+            onGestureAction(act, lbl)
+            invalidate()
+            continuousHandler.postDelayed(this, 380L)
+        }
+    }
 
     // Post-trigger Sleipnir icon HUD flash & fade state
     private var flashAction = ""
@@ -186,12 +206,27 @@ class GestureOverlayView(
     }
 
     override fun onDetachedFromWindow() {
+        stopContinuousSwitch()
         clearFlashHud()
         resetTracking(keepDedicated = false)
         multiTouchAborted = false
         overflowAborted = false
         super.onDetachedFromWindow()
     }
+
+    private fun stopContinuousSwitch() {
+        continuousHandler.removeCallbacks(continuousRunnable)
+        continuousDir = 0
+        continuousFiredOnce = false
+    }
+
+    private fun recognizeWithBounds(): GestureRecognitionResult {
+        val wDp = if (width > 0) width / density else 360f
+        val hDp = if (height > 0) height / density else 720f
+        return RustBridge.recognizeGesture(pointsDp.toFloatArray(), wDp, hDp)
+    }
+
+    private fun isToggleOn(key: String): Boolean = gestureToggles[key] ?: true
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         if (!gestureEnabled && !dedicatedMode) {
@@ -265,10 +300,15 @@ class GestureOverlayView(
                     if (added) updateRecognition()
 
                     val isVerticalOnly = currentPattern.isNotEmpty() && currentPattern.all { it == 'U' || it == 'D' }
-                    val isAssignedCompound = (currentPattern == "S" || (currentPattern.length >= 2 && !isVerticalOnly)) &&
+                    val isAssignedCompound = (currentPattern == "S" ||
+                        currentPattern == "UD_BOTTOM" ||
+                        currentPattern == "DIAG_TR" ||
+                        currentPattern == "DIAG_BL" ||
+                        (currentPattern.length >= 2 && !isVerticalOnly)) &&
                         currentAction != "none"
 
                     val isEdgeHorizontalSwipe = startedAtEdge &&
+                        (isToggleOn("swipe_tab") || isToggleOn("edge_continuous_tab")) &&
                         abs(dx) >= swipeTriggerPx &&
                         abs(dx) > abs(dy) * 2.2f &&
                         !canScrollHorizontally(if (dx > 0) -1 else 1)
@@ -276,6 +316,11 @@ class GestureOverlayView(
                     if (isAssignedCompound || isEdgeHorizontalSwipe) {
                         flashAnimator?.cancel()
                         captureGestureAndCancelChild(ev)
+                        if (isEdgeHorizontalSwipe && !isAssignedCompound && isToggleOn("edge_continuous_tab")) {
+                            continuousDir = if (dx < 0) 1 else -1
+                            continuousFiredOnce = false
+                            continuousHandler.postDelayed(continuousRunnable, 420L)
+                        }
                         invalidate()
                         return true
                     }
@@ -304,11 +349,14 @@ class GestureOverlayView(
                     return if (wasCaptured) true else super.dispatchTouchEvent(ev)
                 }
                 if (gestureCaptured) {
-                    val res = RustBridge.recognizeGesture(pointsDp.toFloatArray())
+                    val wasContinuousFired = continuousFiredOnce
+                    val res = recognizeWithBounds()
                     val wasDedicated = dedicatedMode
                     val hadSeenS = seenS
                     resetTracking(keepDedicated = false)
-                    if (!isBlockedFallbackClose(res, hadSeenS) && res.action != "none" && res.pattern.isNotEmpty()) {
+                    if (wasContinuousFired) {
+                        triggerFlashHud(res.action.takeIf { it != "none" } ?: currentAction)
+                    } else if (!isBlockedFallbackClose(res, hadSeenS) && res.action != "none" && res.pattern.isNotEmpty()) {
                         triggerFlashHud(res.action)
                         onGestureAction(res.action, res.label)
                     } else if (wasDedicated) {
@@ -316,9 +364,13 @@ class GestureOverlayView(
                     }
                     return true
                 } else if (trackingPointer && pointsDp.size >= 8) {
-                    val res = RustBridge.recognizeGesture(pointsDp.toFloatArray())
+                    val res = recognizeWithBounds()
                     val isVerticalOnly = res.pattern.isNotEmpty() && res.pattern.all { it == 'U' || it == 'D' }
-                    val canTrigger = (res.pattern == "S" || (res.pattern.length >= 2 && !isVerticalOnly)) &&
+                    val canTrigger = (res.pattern == "S" ||
+                        res.pattern == "UD_BOTTOM" ||
+                        res.pattern == "DIAG_TR" ||
+                        res.pattern == "DIAG_BL" ||
+                        (res.pattern.length >= 2 && !isVerticalOnly)) &&
                         res.action != "none"
                     if (canTrigger && !isBlockedFallbackClose(res, seenS)) {
                         captureGestureAndCancelChild(ev)
@@ -381,7 +433,7 @@ class GestureOverlayView(
 
     private fun updateRecognition() {
         if (pointsDp.size < 4) return
-        val res = RustBridge.recognizeGesture(pointsDp.toFloatArray())
+        val res = recognizeWithBounds()
         currentPattern = res.pattern
         currentAction = res.action
         currentLabel = res.label
@@ -391,6 +443,7 @@ class GestureOverlayView(
     }
 
     private fun resetTracking(keepDedicated: Boolean) {
+        stopContinuousSwitch()
         trackingPointer = false
         gestureCaptured = false
         if (!keepDedicated) dedicatedMode = false
@@ -568,24 +621,74 @@ class GestureOverlayView(
                 }
             }
 
-            "reload", "restore_closed_tab" -> {
+            "reload", "reload_group", "restore_closed_tab" -> {
                 val r = half * 0.65f
-                val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+                tempRect.set(cx - r, cy - r, cx + r, cy + r)
                 iconStrokePaint.strokeWidth = 9f * density
-                if (action == "reload") {
-                    canvas.drawArc(oval, -50f, 290f, false, iconStrokePaint)
-                    // Arrowhead at top-right
+                if (action == "reload" || action == "reload_group") {
+                    canvas.drawArc(tempRect, -50f, 290f, false, iconStrokePaint)
                     val ax = cx + r * 0.68f
                     val ay = cy - r * 0.72f
                     canvas.drawLine(ax - 12f * density, ay + 2f * density, ax, ay, iconStrokePaint)
                     canvas.drawLine(ax - 2f * density, ay - 12f * density, ax, ay, iconStrokePaint)
+                    if (action == "reload_group") {
+                        val r2 = half * 0.36f
+                        tempRect.set(cx - r2, cy - r2, cx + r2, cy + r2)
+                        iconStrokePaint.strokeWidth = 6.5f * density
+                        canvas.drawArc(tempRect, -40f, 280f, false, iconStrokePaint)
+                    }
                 } else {
-                    canvas.drawArc(oval, 230f, -290f, false, iconStrokePaint)
+                    canvas.drawArc(tempRect, 230f, -290f, false, iconStrokePaint)
                     val ax = cx - r * 0.68f
                     val ay = cy - r * 0.72f
                     canvas.drawLine(ax + 12f * density, ay + 2f * density, ax, ay, iconStrokePaint)
                     canvas.drawLine(ax + 2f * density, ay - 12f * density, ax, ay, iconStrokePaint)
                 }
+            }
+
+            "open_bookmarks" -> {
+                // Big 5-pointed star
+                tempCardPath.reset()
+                val outerR = half * 0.85f
+                val innerR = half * 0.38f
+                for (i in 0 until 10) {
+                    val rad = Math.toRadians((-90 + i * 36).toDouble())
+                    val r = if (i % 2 == 0) outerR else innerR
+                    val px = cx + (r * Math.cos(rad)).toFloat()
+                    val py = cy + (r * Math.sin(rad)).toFloat()
+                    if (i == 0) tempCardPath.moveTo(px, py) else tempCardPath.lineTo(px, py)
+                }
+                tempCardPath.close()
+                canvas.drawPath(tempCardPath, iconFillPaint)
+            }
+
+            "enter_fullscreen" -> {
+                iconStrokePaint.strokeWidth = 7.5f * density
+                val b = half * 0.75f
+                val arm = half * 0.36f
+                // 4 corners pointing outward
+                canvas.drawLine(cx - b, cy - b, cx - b + arm, cy - b, iconStrokePaint)
+                canvas.drawLine(cx - b, cy - b, cx - b, cy - b + arm, iconStrokePaint)
+                canvas.drawLine(cx + b, cy - b, cx + b - arm, cy - b, iconStrokePaint)
+                canvas.drawLine(cx + b, cy - b, cx + b, cy - b + arm, iconStrokePaint)
+                canvas.drawLine(cx - b, cy + b, cx - b + arm, cy + b, iconStrokePaint)
+                canvas.drawLine(cx - b, cy + b, cx - b, cy + b - arm, iconStrokePaint)
+                canvas.drawLine(cx + b, cy + b, cx + b - arm, cy + b, iconStrokePaint)
+                canvas.drawLine(cx + b, cy + b, cx + b, cy + b - arm, iconStrokePaint)
+            }
+
+            "exit_fullscreen" -> {
+                iconStrokePaint.strokeWidth = 7.5f * density
+                val b = half * 0.34f
+                val arm = half * 0.36f
+                canvas.drawLine(cx - b, cy - b, cx - b - arm, cy - b, iconStrokePaint)
+                canvas.drawLine(cx - b, cy - b, cx - b, cy - b - arm, iconStrokePaint)
+                canvas.drawLine(cx + b, cy - b, cx + b + arm, cy - b, iconStrokePaint)
+                canvas.drawLine(cx + b, cy - b, cx + b, cy - b - arm, iconStrokePaint)
+                canvas.drawLine(cx - b, cy + b, cx - b - arm, cy + b, iconStrokePaint)
+                canvas.drawLine(cx - b, cy + b, cx - b, cy + b + arm, iconStrokePaint)
+                canvas.drawLine(cx + b, cy + b, cx + b + arm, cy + b, iconStrokePaint)
+                canvas.drawLine(cx + b, cy + b, cx + b, cy + b + arm, iconStrokePaint)
             }
 
             "new_tab" -> {
@@ -636,17 +739,23 @@ class GestureOverlayView(
 
     companion object {
         fun formatPatternArrows(pattern: String): String {
-            if (pattern == "CIRCLE") return "↻ (時計回り円)"
-            if (pattern == "S") return "S (S字)"
-            return pattern.map {
-                when (it) {
-                    'U' -> "↑"
-                    'D' -> "↓"
-                    'L' -> "←"
-                    'R' -> "→"
-                    else -> it.toString()
-                }
-            }.joinToString(" ")
+            return when (pattern) {
+                "CIRCLE" -> "↻ (時計回り円)"
+                "CIRCLE2" -> "↻↻ (時計回り円2周)"
+                "S" -> "S (ジグザグS字)"
+                "UD_BOTTOM" -> "↑↓ (上→下画面外)"
+                "DIAG_TR" -> "↗ (左下→右上対角線)"
+                "DIAG_BL" -> "↙ (右上→左下対角線)"
+                else -> pattern.map {
+                    when (it) {
+                        'U' -> "↑"
+                        'D' -> "↓"
+                        'L' -> "←"
+                        'R' -> "→"
+                        else -> it.toString()
+                    }
+                }.joinToString(" ")
+            }
         }
     }
 }

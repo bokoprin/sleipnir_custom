@@ -188,6 +188,12 @@ class TabWebViewPool(
         wv.loadUrl(url)
     }
 
+    fun reloadTabs(tabIds: Set<Long>) {
+        for (tid in tabIds) {
+            pool[tid]?.reload()
+        }
+    }
+
     fun applyDesktopMode(tab: TabItem, reload: Boolean = true) {
         val wv = pool[tab.id] ?: return
         applyDesktopMode(wv, tab.desktopMode, reload)

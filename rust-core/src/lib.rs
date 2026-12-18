@@ -7,12 +7,14 @@ pub mod url_utils;
 
 use crate::adblock::AdBlocker;
 use crate::bookmarks::{BookmarkFolder, BookmarkItem, SearchEngine};
-use crate::gesture::{recognize_gesture, recognize_gesture_with_options, GestureAction};
+use crate::gesture::{
+    default_gesture_toggles, recognize_sleipnir_gesture, GestureAction, GESTURE_TOGGLE_KEYS,
+};
 use crate::state::{now_unix_secs, BrowserState};
 use crate::sync::{export_backup_json, import_backup_json};
 use crate::url_utils::normalize_input;
 use jni::objects::{JClass, JFloatArray, JString};
-use jni::sys::{jboolean, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jfloat, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -165,7 +167,12 @@ enum Command {
         pattern: String,
         action: GestureAction,
     },
+    SetGestureToggle {
+        key: String,
+        enabled: bool,
+    },
     ResetGestureMappings,
+    ResetGestureToggles,
     ToggleWhitelistHost {
         host: String,
     },
@@ -605,12 +612,13 @@ impl BrowserEngine {
                     .as_bytes()
                     .windows(2)
                     .all(|w| w[0] != w[1]);
-                let valid = key == "CIRCLE"
-                    || key == "S"
-                    || (!key.is_empty()
-                        && key.len() <= 4
-                        && no_consecutive_dup
-                        && key.chars().all(|c| matches!(c, 'U' | 'D' | 'L' | 'R')));
+                let valid = matches!(
+                    key.as_str(),
+                    "CIRCLE" | "CIRCLE2" | "S" | "UD_BOTTOM" | "DIAG_TR" | "DIAG_BL"
+                ) || (!key.is_empty()
+                    && key.len() <= 4
+                    && no_consecutive_dup
+                    && key.chars().all(|c| matches!(c, 'U' | 'D' | 'L' | 'R')));
                 if valid {
                     self.state.settings.gesture_map.insert(key, action);
                     should_persist = true;
@@ -619,8 +627,23 @@ impl BrowserEngine {
                     error = Some("Invalid gesture pattern".to_string());
                 }
             }
+            Command::SetGestureToggle { key, enabled } => {
+                let clean = key.trim().to_ascii_lowercase();
+                if GESTURE_TOGGLE_KEYS.contains(&clean.as_str()) {
+                    self.state.settings.gesture_toggles.insert(clean, enabled);
+                    should_persist = true;
+                } else {
+                    ok = false;
+                    error = Some("Invalid gesture toggle key".to_string());
+                }
+            }
             Command::ResetGestureMappings => {
                 self.state.settings.gesture_map = crate::gesture::default_gesture_map();
+                self.state.settings.gesture_toggles = default_gesture_toggles();
+                should_persist = true;
+            }
+            Command::ResetGestureToggles => {
+                self.state.settings.gesture_toggles = default_gesture_toggles();
                 should_persist = true;
             }
             Command::ToggleWhitelistHost { host } => {
@@ -804,7 +827,18 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeRecognizeGest
     _class: JClass<'local>,
     points_flat: JFloatArray<'local>,
 ) -> jstring {
-    recognize_gesture_jni(&mut env, &points_flat, false)
+    recognize_gesture_jni(&mut env, &points_flat, 360.0, 720.0, false)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeRecognizeGestureWithBounds<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    points_flat: JFloatArray<'local>,
+    view_w_dp: jfloat,
+    view_h_dp: jfloat,
+) -> jstring {
+    recognize_gesture_jni(&mut env, &points_flat, view_w_dp, view_h_dp, false)
 }
 
 #[no_mangle]
@@ -813,13 +847,15 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeRecognizeGest
     _class: JClass<'local>,
     points_flat: JFloatArray<'local>,
 ) -> jstring {
-    recognize_gesture_jni(&mut env, &points_flat, true)
+    recognize_gesture_jni(&mut env, &points_flat, 360.0, 720.0, true)
 }
 
 fn recognize_gesture_jni<'local>(
     env: &mut JNIEnv<'local>,
     points_flat: &JFloatArray<'local>,
-    force_allow_s: bool,
+    view_w_dp: f32,
+    view_h_dp: f32,
+    allow_disabled_for_record: bool,
 ) -> jstring {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if env.exception_check().unwrap_or(false) {
@@ -834,20 +870,15 @@ fn recognize_gesture_jni<'local>(
             .map_err(|e| format!("get_float_array_region failed: {e}"))?;
         let lock = ENGINE.get().ok_or_else(|| "Engine not initialized".to_string())?;
         let guard = lock.read().map_err(|_| "lock poisoned".to_string())?;
-        let res = if force_allow_s {
-            recognize_gesture_with_options(
-                &buf,
-                guard.state.settings.gesture_sensitivity,
-                &guard.state.settings.gesture_map,
-                true,
-            )
-        } else {
-            recognize_gesture(
-                &buf,
-                guard.state.settings.gesture_sensitivity,
-                &guard.state.settings.gesture_map,
-            )
-        };
+        let res = recognize_sleipnir_gesture(
+            &buf,
+            view_w_dp,
+            view_h_dp,
+            guard.state.settings.gesture_sensitivity,
+            &guard.state.settings.gesture_map,
+            &guard.state.settings.gesture_toggles,
+            allow_disabled_for_record,
+        );
         serde_json::to_string(&res).map_err(|e| e.to_string())
     }));
 

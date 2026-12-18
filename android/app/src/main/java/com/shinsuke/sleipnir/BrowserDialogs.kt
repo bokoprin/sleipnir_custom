@@ -1,16 +1,20 @@
 package com.shinsuke.sleipnir
 
 import android.app.AlertDialog
+import android.app.Dialog
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
+import android.os.Build
 import android.text.InputType
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -462,9 +466,31 @@ object BrowserDialogs {
             .show()
     }
 
+    private data class SleipnirGestureItem(
+        val key: String,
+        val title: String,
+        val subtitle: String,
+    )
+
+    private val OFFICIAL_12_GESTURES = listOf(
+        SleipnirGestureItem("swipe_tab", "左右スワイプ", "TouchPaging (タブの切り替え)"),
+        SleipnirGestureItem("edge_continuous_tab", "画面外から左右スワイプ", "タブを連続して切り替え"),
+        SleipnirGestureItem("back_forward", "上→左／上→右", "戻る／進む"),
+        SleipnirGestureItem("close_tab", "L字 (下→右)", "タブを閉じる"),
+        SleipnirGestureItem("close_all_tabs", "L字を2回", "すべてのタブを閉じる"),
+        SleipnirGestureItem("restore_tab", "U字", "閉じたタブを復元"),
+        SleipnirGestureItem("new_tab", "逆L字 (下→左)", "新規タブ"),
+        SleipnirGestureItem("reload", "時計回りの円", "ページを更新"),
+        SleipnirGestureItem("reload_group", "時計回りの円を2周", "タブグループごと更新"),
+        SleipnirGestureItem("open_bookmarks", "上→下で画面外まで", "ブックマーク画面を開く"),
+        SleipnirGestureItem("focus_search", "ジグザグのS字", "検索"),
+        SleipnirGestureItem("toggle_fullscreen", "左下／右上の角から対角線", "全画面／全画面を解除"),
+    )
+
     fun showGestureConfigDialog(
         context: Context,
         getSnapshot: () -> BrowserSnapshot,
+        onSetToggle: (String, Boolean) -> Boolean,
         onSetMapping: (String, String) -> Boolean,
         onSetSensitivity: (Float) -> Boolean,
         onResetDefaults: () -> Boolean,
@@ -477,139 +503,351 @@ object BrowserDialogs {
             "prev_tab" to "前のタブ",
             "go_back" to "戻る",
             "go_forward" to "進む",
-            "reload" to "再読み込み",
+            "reload" to "ページを更新",
+            "reload_group" to "タブグループごと更新",
+            "open_bookmarks" to "ブックマーク画面を開く",
+            "enter_fullscreen" to "全画面表示",
+            "exit_fullscreen" to "全画面を解除",
             "scroll_top" to "ページ先頭へ",
             "scroll_bottom" to "ページ末尾へ",
-            "new_tab" to "新しいタブ",
+            "new_tab" to "新規タブ",
             "show_tab_list" to "タブ一覧",
             "toggle_desktop_mode" to "PC版表示切替",
             "find_in_page" to "ページ内検索",
-            "focus_search" to "検索 / URL入力",
+            "focus_search" to "検索",
             "none" to "未割り当て",
         )
 
         val d = context.resources.displayMetrics.density
-        val snapshot = getSnapshot()
-
+        val dlg = Dialog(context, android.R.style.Theme_DeviceDefault_NoActionBar)
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding((16 * d).toInt(), (10 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
+            setBackgroundColor(Color.parseColor("#14171A"))
         }
 
-        // Sensitivity slider (L-1: roundToInt)
-        val curSens = snapshot.settings.gestureSensitivity
-        val sensLabel = TextView(context).apply {
-            text = "ジェスチャー感度: ${"%.1f".format(curSens)} (大きいほど短い動きで反応)"
-            setPadding(0, (4 * d).toInt(), 0, (4 * d).toInt())
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+                v.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+            } else {
+                @Suppress("DEPRECATION")
+                v.setPadding(
+                    insets.systemWindowInsetLeft,
+                    insets.systemWindowInsetTop,
+                    insets.systemWindowInsetRight,
+                    insets.systemWindowInsetBottom,
+                )
+            }
+            insets
         }
-        root.addView(sensLabel)
-        val seek = SeekBar(context).apply {
-            max = 21 // 0.4 .. 2.5 in 0.1 steps
-            progress = ((curSens - 0.4f) * 10f).roundToInt().coerceIn(0, 21)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                    val v = 0.4f + p * 0.1f
-                    sensLabel.text = "ジェスチャー感度: ${"%.1f".format(v)} (大きいほど短い動きで反応)"
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {
-                    val v = 0.4f + progress * 0.1f
-                    onSetSensitivity(v)
-                }
-            })
-        }
-        root.addView(seek)
 
-        val drawBtn = Button(context).apply {
-            text = "＋ ジェスチャーを描いて設定"
+        // Sleipnir-style top toolbar (← | ジェスチャ設定 | 初期化)
+        val toolbar = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#1C2024"))
+            setPadding((6 * d).toInt(), (10 * d).toInt(), (10 * d).toInt(), (10 * d).toInt())
         }
-        root.addView(drawBtn, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-        ).apply { topMargin = (8 * d).toInt(); bottomMargin = (8 * d).toInt() })
+        val backBtn = TextView(context).apply {
+            text = "←"
+            textSize = 22f
+            setTextColor(Color.WHITE)
+            setPadding((12 * d).toInt(), (4 * d).toInt(), (14 * d).toInt(), (4 * d).toInt())
+            setOnClickListener { dlg.dismiss() }
+        }
+        val titleTv = TextView(context).apply {
+            text = "ジェスチャ設定"
+            textSize = 19f
+            setTextColor(Color.WHITE)
+        }
+        val resetTv = TextView(context).apply {
+            text = "初期化"
+            textSize = 14f
+            setTextColor(Color.parseColor("#29B6F6"))
+            setPadding((12 * d).toInt(), (6 * d).toInt(), (8 * d).toInt(), (6 * d).toInt())
+        }
+        toolbar.addView(backBtn)
+        toolbar.addView(titleTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        toolbar.addView(resetTv)
+        root.addView(toolbar)
 
+        val scroll = ScrollView(context)
         val listContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
-        val scroll = ScrollView(context).apply {
-            addView(listContainer)
-        }
-        root.addView(scroll, LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            (280 * d).toInt(),
-        ))
+        scroll.addView(listContainer)
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        fun patternScopeNote(pat: String): String {
-            return when {
-                pat == "L" || pat == "R" -> " [画面端]"
-                pat.all { it == 'U' || it == 'D' } -> " [専用モード]"
-                else -> ""
-            }
-        }
-
-        fun rebuildList() {
+        fun rebuildScreen() {
             listContainer.removeAllViews()
             val curSnap = getSnapshot()
-            val knownPatterns = linkedSetOf(
-                "DR", "DRU", "DRDR", "UR", "UL", "DL", "L", "R", "CIRCLE", "S", "UD", "DU",
-            )
-            knownPatterns.addAll(curSnap.settings.gestureMap.keys)
-            val entries = knownPatterns.sorted().map { pat ->
-                pat to (curSnap.settings.gestureMap[pat] ?: "none")
-            }
-            for ((pat, act) in entries) {
-                val ja = actions.firstOrNull { it.first == act }?.second ?: act
-                val note = patternScopeNote(pat)
-                val rowBtn = Button(context).apply {
-                    text = "${GestureOverlayView.formatPatternArrows(pat)} ($pat)$note  →  $ja"
-                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
-                    isAllCaps = false
-                    setOnClickListener {
-                        val actNames = actions.map { it.second }.toTypedArray()
-                        val curIdx = actions.indexOfFirst { it.first == act }.coerceAtLeast(0)
-                        AlertDialog.Builder(context)
-                            .setTitle("${GestureOverlayView.formatPatternArrows(pat)} ($pat)$note")
-                            .setSingleChoiceItems(actNames, curIdx) { d2, aIdx ->
-                                if (onSetMapping(pat, actions[aIdx].first)) {
-                                    rebuildList()
-                                    d2.dismiss()
-                                }
-                            }
-                            .setNegativeButton("キャンセル", null)
-                            .show()
+
+            for (item in OFFICIAL_12_GESTURES) {
+                val row = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding((16 * d).toInt(), (12 * d).toInt(), (16 * d).toInt(), (12 * d).toInt())
+                }
+                val iconView = GestureGuideIconView(context, item.key)
+                row.addView(iconView, LinearLayout.LayoutParams((54 * d).toInt(), (54 * d).toInt()).apply {
+                    marginEnd = (16 * d).toInt()
+                })
+
+                val textCol = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                val tView = TextView(context).apply {
+                    text = item.title
+                    textSize = 16f
+                    setTextColor(Color.parseColor("#E6EAEE"))
+                }
+                val subView = TextView(context).apply {
+                    text = item.subtitle
+                    textSize = 13f
+                    setTextColor(Color.parseColor("#8D969E"))
+                }
+                textCol.addView(tView)
+                textCol.addView(subView)
+                row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+
+                val isChecked = curSnap.settings.gestureToggles[item.key] ?: true
+                val sw = Switch(context).apply {
+                    this.isChecked = isChecked
+                    setOnCheckedChangeListener { _, checked ->
+                        onSetToggle(item.key, checked)
                     }
                 }
-                listContainer.addView(rowBtn)
+                row.addView(sw)
+                listContainer.addView(row)
+
+                val divider = View(context).apply {
+                    setBackgroundColor(Color.parseColor("#24292E"))
+                }
+                listContainer.addView(divider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * d).toInt().coerceAtLeast(1)))
+            }
+
+            // Sensitivity + custom draw section at bottom
+            val footer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding((16 * d).toInt(), (14 * d).toInt(), (16 * d).toInt(), (20 * d).toInt())
+            }
+            val curSens = curSnap.settings.gestureSensitivity
+            val sensLabel = TextView(context).apply {
+                text = "ジェスチャー感度: ${"%.1f".format(curSens)}"
+                setTextColor(Color.parseColor("#B0B8C0"))
+                textSize = 13.5f
+            }
+            footer.addView(sensLabel)
+            val seek = SeekBar(context).apply {
+                max = 21
+                progress = ((curSens - 0.4f) * 10f).roundToInt().coerceIn(0, 21)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                        sensLabel.text = "ジェスチャー感度: ${"%.1f".format(0.4f + p * 0.1f)}"
+                    }
+                    override fun onStartTrackingTouch(sb: SeekBar?) {}
+                    override fun onStopTrackingTouch(sb: SeekBar?) {
+                        onSetSensitivity(0.4f + progress * 0.1f)
+                    }
+                })
+            }
+            footer.addView(seek)
+
+            val drawBtn = Button(context).apply {
+                text = "＋ 手描きでカスタム割り当てを追加"
+                setOnClickListener {
+                    showDrawGestureDialog(context, actions, getSnapshot) { pat, act ->
+                        val ok = onSetMapping(pat, act)
+                        if (ok) rebuildScreen()
+                        ok
+                    }
+                }
+            }
+            footer.addView(drawBtn, LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { topMargin = (10 * d).toInt() })
+
+            listContainer.addView(footer)
+        }
+
+        resetTv.setOnClickListener {
+            if (onResetDefaults()) {
+                rebuildScreen()
+                Toast.makeText(context, "ジェスチャ設定を初期化しました", Toast.LENGTH_SHORT).show()
             }
         }
 
-        rebuildList()
+        rebuildScreen()
+        dlg.setContentView(root)
+        dlg.show()
+    }
 
-        drawBtn.setOnClickListener {
-            showDrawGestureDialog(context, actions, getSnapshot) { pat, act ->
-                val ok = onSetMapping(pat, act)
-                if (ok) rebuildList()
-                ok
+    private class GestureGuideIconView(
+        context: Context,
+        private val key: String,
+    ) : View(context) {
+        private val d = resources.displayMetrics.density
+        private val cyan = Color.parseColor("#29B6F6")
+        private val grayBar = Color.parseColor("#54606A")
+
+        private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = cyan
+            style = Paint.Style.STROKE
+            strokeWidth = 3.2f * d
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = cyan
+            style = Paint.Style.FILL
+        }
+        private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = grayBar
+            style = Paint.Style.STROKE
+            strokeWidth = 2.4f * d
+        }
+        private val path = Path()
+        private val oval = RectF()
+
+        private fun arrowHead(canvas: Canvas, tx: Float, ty: Float, fromX: Float, fromY: Float) {
+            val ang = Math.atan2((ty - fromY).toDouble(), (tx - fromX).toDouble())
+            val len = 6.5f * d
+            for (delta in listOf(2.45, -2.45)) {
+                val ax = tx + (len * Math.cos(ang + delta)).toFloat()
+                val ay = ty + (len * Math.sin(ang + delta)).toFloat()
+                canvas.drawLine(tx, ty, ax, ay, linePaint)
             }
         }
 
-        val parentDlg = AlertDialog.Builder(context)
-            .setTitle("ジェスチャー設定")
-            .setView(root)
-            .setNeutralButton("割り当てを初期化", null)
-            .setNegativeButton("閉じる", null)
-            .create()
+        private fun startDot(canvas: Canvas, x: Float, y: Float) {
+            canvas.drawCircle(x, y, 3.6f * d, dotPaint)
+        }
 
-        // M-4: Override neutral button so dialog stays open and rebuilds list
-        parentDlg.setOnShowListener {
-            parentDlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
-                if (onResetDefaults()) {
-                    rebuildList()
-                    Toast.makeText(context, "ジェスチャー割り当てを初期化しました", Toast.LENGTH_SHORT).show()
+        override fun onDraw(canvas: Canvas) {
+            val w = width.toFloat()
+            val h = height.toFloat()
+            val m = 9f * d
+            when (key) {
+                "swipe_tab" -> {
+                    startDot(canvas, m, h * 0.36f)
+                    canvas.drawLine(m, h * 0.36f, w - m, h * 0.28f, linePaint)
+                    arrowHead(canvas, w - m, h * 0.28f, m, h * 0.36f)
+
+                    startDot(canvas, w - m, h * 0.64f)
+                    canvas.drawLine(w - m, h * 0.64f, m, h * 0.72f, linePaint)
+                    arrowHead(canvas, m, h * 0.72f, w - m, h * 0.64f)
+                }
+                "edge_continuous_tab" -> {
+                    canvas.drawLine(m + 7f * d, m * 0.7f, m + 7f * d, h - m * 0.7f, barPaint)
+                    canvas.drawLine(w - m - 7f * d, m * 0.7f, w - m - 7f * d, h - m * 0.7f, barPaint)
+                    startDot(canvas, m * 0.5f, h * 0.34f)
+                    canvas.drawLine(m * 0.5f, h * 0.34f, w - m, h * 0.28f, linePaint)
+                    arrowHead(canvas, w - m, h * 0.28f, m * 0.5f, h * 0.34f)
+
+                    startDot(canvas, w - m * 0.5f, h * 0.68f)
+                    canvas.drawLine(w - m * 0.5f, h * 0.68f, m, h * 0.74f, linePaint)
+                    arrowHead(canvas, m, h * 0.74f, w - m * 0.5f, h * 0.68f)
+                }
+                "back_forward" -> {
+                    val cx = w * 0.5f
+                    startDot(canvas, cx, h - m)
+                    canvas.drawLine(cx, h - m, cx, h * 0.32f, linePaint)
+                    canvas.drawLine(cx, h * 0.32f, m, h * 0.32f, linePaint)
+                    arrowHead(canvas, m, h * 0.32f, cx, h * 0.32f)
+                    canvas.drawLine(cx, h * 0.32f, w - m, h * 0.32f, linePaint)
+                    arrowHead(canvas, w - m, h * 0.32f, cx, h * 0.32f)
+                }
+                "close_tab" -> {
+                    startDot(canvas, m * 1.4f, m)
+                    path.reset()
+                    path.moveTo(m * 1.4f, m)
+                    path.lineTo(m * 1.4f, h - m * 1.3f)
+                    path.lineTo(w - m, h - m * 1.3f)
+                    canvas.drawPath(path, linePaint)
+                    arrowHead(canvas, w - m, h - m * 1.3f, m * 1.4f, h - m * 1.3f)
+                }
+                "close_all_tabs" -> {
+                    startDot(canvas, m, m * 0.9f)
+                    val mx = w * 0.5f
+                    val my = h * 0.48f
+                    path.reset()
+                    path.moveTo(m, m * 0.9f)
+                    path.lineTo(m, my)
+                    path.lineTo(mx, my)
+                    path.lineTo(mx, h - m)
+                    path.lineTo(w - m, h - m)
+                    canvas.drawPath(path, linePaint)
+                    arrowHead(canvas, w - m, h - m, mx, h - m)
+                }
+                "restore_tab" -> {
+                    startDot(canvas, m * 1.4f, m * 1.2f)
+                    path.reset()
+                    path.moveTo(m * 1.4f, m * 1.2f)
+                    path.lineTo(m * 1.4f, h - m * 1.2f)
+                    path.lineTo(w - m * 1.4f, h - m * 1.2f)
+                    path.lineTo(w - m * 1.4f, m * 1.2f)
+                    canvas.drawPath(path, linePaint)
+                    arrowHead(canvas, w - m * 1.4f, m * 1.2f, w - m * 1.4f, h - m * 1.2f)
+                }
+                "new_tab" -> {
+                    startDot(canvas, w - m * 1.4f, m)
+                    path.reset()
+                    path.moveTo(w - m * 1.4f, m)
+                    path.lineTo(w - m * 1.4f, h - m * 1.3f)
+                    path.lineTo(m, h - m * 1.3f)
+                    canvas.drawPath(path, linePaint)
+                    arrowHead(canvas, m, h - m * 1.3f, w - m * 1.4f, h - m * 1.3f)
+                }
+                "reload" -> {
+                    val r = (w - m * 2.2f) * 0.5f
+                    val cx = w * 0.5f
+                    val cy = h * 0.52f
+                    oval.set(cx - r, cy - r, cx + r, cy + r)
+                    canvas.drawArc(oval, -65f, 300f, false, linePaint)
+                    startDot(canvas, cx + r * 0.42f, cy - r * 0.90f)
+                    arrowHead(canvas, cx - r * 0.5f, cy - r * 0.85f, cx - r * 0.9f, cy - r * 0.3f)
+                }
+                "reload_group" -> {
+                    val cx = w * 0.5f
+                    val cy = h * 0.54f
+                    val rOuter = (w - m * 2f) * 0.5f
+                    val rInner = rOuter * 0.54f
+                    oval.set(cx - rOuter, cy - rOuter, cx + rOuter, cy + rOuter)
+                    canvas.drawArc(oval, -85f, 310f, false, linePaint)
+                    oval.set(cx - rInner, cy - rInner, cx + rInner, cy + rInner)
+                    canvas.drawArc(oval, -80f, 300f, false, linePaint)
+                    startDot(canvas, cx, cy)
+                    arrowHead(canvas, cx - rOuter * 0.3f, cy - rOuter * 0.94f, cx - rOuter * 0.8f, cy - rOuter * 0.5f)
+                }
+                "open_bookmarks" -> {
+                    canvas.drawLine(m * 0.7f, h - m * 1.2f, w - m * 0.7f, h - m * 1.2f, barPaint)
+                    startDot(canvas, m * 1.6f, h * 0.56f)
+                    path.reset()
+                    path.moveTo(m * 1.6f, h * 0.56f)
+                    path.lineTo(w * 0.46f, m * 1.1f)
+                    path.lineTo(w * 0.66f, h - m * 0.7f)
+                    canvas.drawPath(path, linePaint)
+                    arrowHead(canvas, w * 0.66f, h - m * 0.7f, w * 0.46f, m * 1.1f)
+                }
+                "focus_search" -> {
+                    startDot(canvas, w * 0.68f, m * 1.0f)
+                    path.reset()
+                    path.moveTo(w * 0.68f, m * 1.0f)
+                    path.lineTo(m * 1.3f, h * 0.44f)
+                    path.lineTo(w - m * 1.3f, h * 0.56f)
+                    path.lineTo(w * 0.34f, h - m * 1.0f)
+                    canvas.drawPath(path, linePaint)
+                    arrowHead(canvas, w * 0.34f, h - m * 1.0f, w - m * 1.3f, h * 0.56f)
+                }
+                "toggle_fullscreen" -> {
+                    startDot(canvas, m * 1.1f, h - m * 1.1f)
+                    canvas.drawLine(m * 1.1f, h - m * 1.1f, w - m * 1.1f, m * 1.1f, linePaint)
+                    arrowHead(canvas, w - m * 1.1f, m * 1.1f, m * 1.1f, h - m * 1.1f)
+                    arrowHead(canvas, m * 1.1f, h - m * 1.1f, w - m * 1.1f, m * 1.1f)
                 }
             }
         }
-        parentDlg.show()
     }
 
     private fun showDrawGestureDialog(
