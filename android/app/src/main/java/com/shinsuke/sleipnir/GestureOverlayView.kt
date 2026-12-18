@@ -526,7 +526,6 @@ class GestureOverlayView(
         }
 
         if (gestureCaptured) {
-            canvas.drawPath(path, linePaint)
             if (currentPattern.isNotEmpty() && currentAction != "none") {
                 drawSleipnirIconHud(canvas, currentAction, currentLabel, 1f)
             }

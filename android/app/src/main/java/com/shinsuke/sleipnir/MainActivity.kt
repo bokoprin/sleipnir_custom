@@ -965,6 +965,10 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         dispatchAndRender("switch_relative_tab", mapOf("delta" to delta, "persist" to persist), reloadTab = true)
     }
 
+    override fun onToggleFullscreen() {
+        setBrowserFullscreen(!browserFullscreenMode)
+    }
+
     override fun onEnterGestureMode() {
         gestureOverlay.enterDedicatedGestureMode()
     }

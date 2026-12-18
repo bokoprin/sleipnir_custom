@@ -25,6 +25,7 @@ interface TabBarCallbacks {
     fun onTabLongPress(tab: TabItem)
     fun onNewTab()
     fun onShowGroupDialog()
+    fun onToggleFullscreen()
     fun onEnterGestureMode()
     fun getTabThumbnail(tabId: Long): Bitmap?
 }
@@ -57,8 +58,12 @@ class TabBarView(
 
         val btnW = (40 * density).toInt()
         gridBtn = GridIconButton(context).apply {
-            contentDescription = "タブグループとタブ一覧"
-            setOnClickListener { callbacks.onShowGroupDialog() }
+            contentDescription = "全画面表示"
+            setOnClickListener { callbacks.onToggleFullscreen() }
+            setOnLongClickListener {
+                callbacks.onShowGroupDialog()
+                true
+            }
         }
         addView(gridBtn, LayoutParams(btnW, LayoutParams.MATCH_PARENT))
 
