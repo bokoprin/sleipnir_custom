@@ -31,12 +31,8 @@ pub struct BrowserEngine {
 impl BrowserEngine {
     pub fn init(storage_path: PathBuf) -> Self {
         let state_path = storage_path.join("state.json");
-        let raw_version = std::fs::read_to_string(&state_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .and_then(|v| v.get("settings")?.get("gesture_map_version")?.as_u64())
-            .map(|n| n as u32);
-        let state = BrowserState::load_from_path(&state_path);
+        let (state, needs_persist, loaded_from_primary) =
+            BrowserState::load_from_path_detailed(&state_path);
         let adblocker = AdBlocker::new(
             state.settings.adblock_enabled,
             state.adblock_custom_domains.clone(),
@@ -47,10 +43,11 @@ impl BrowserEngine {
             state,
             adblocker,
         };
-        if raw_version.is_some_and(|v| v < crate::state::CURRENT_GESTURE_MAP_VERSION)
-            || (raw_version.is_none() && engine.state_path.exists())
-        {
-            let _ = engine.persist();
+        if needs_persist {
+            // Never overwrite `.bak` with a corrupted primary `state.json`
+            let _ = engine
+                .state
+                .save_to_path_with_backup(&engine.state_path, loaded_from_primary);
         }
         engine
     }
@@ -639,12 +636,14 @@ impl BrowserEngine {
                         && key.len() <= 4
                         && no_consecutive_dup
                         && key.chars().all(|c| matches!(c, 'U' | 'D' | 'L' | 'R')));
-                if valid {
-                    if !is_official && action == GestureAction::None {
-                        self.state.settings.gesture_map.remove(&key);
-                    } else {
-                        self.state.settings.gesture_map.insert(key, action);
-                    }
+                // Allow deleting legacy/invalid custom patterns even if they fail `valid` check
+                if !is_official && action == GestureAction::None {
+                    self.state.settings.gesture_map.remove(&key);
+                    self.state.settings.gesture_map_version =
+                        crate::state::CURRENT_GESTURE_MAP_VERSION;
+                    should_persist = true;
+                } else if valid {
+                    self.state.settings.gesture_map.insert(key, action);
                     self.state.settings.gesture_map_version =
                         crate::state::CURRENT_GESTURE_MAP_VERSION;
                     should_persist = true;
@@ -743,18 +742,32 @@ impl BrowserEngine {
 
 fn to_jstring(env: &mut JNIEnv, s: &str) -> jstring {
     if env.exception_check().unwrap_or(false) {
-        return std::ptr::null_mut();
+        let _ = env.exception_clear();
     }
     env.new_string(s)
         .map(|js| js.into_raw())
-        .unwrap_or(std::ptr::null_mut())
+        .unwrap_or_else(|_| {
+            let _ = env.exception_clear();
+            std::ptr::null_mut()
+        })
+}
+
+fn error_json(msg: &str) -> String {
+    serde_json::json!({ "ok": false, "error": msg }).to_string()
 }
 
 fn get_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
     if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
         return None;
     }
-    env.get_string(s).ok().map(|js| js.into())
+    match env.get_string(s) {
+        Ok(js) => Some(js.into()),
+        Err(_) => {
+            let _ = env.exception_clear();
+            None
+        }
+    }
 }
 
 #[no_mangle]
@@ -780,8 +793,8 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeInit<'local>(
 
     match result {
         Ok(Ok(json)) => to_jstring(&mut env, &json),
-        Ok(Err(e)) => to_jstring(&mut env, &format!("{{\"ok\":false,\"error\":\"{e}\"}}")),
-        Err(_) => to_jstring(&mut env, "{\"ok\":false,\"error\":\"panic in nativeInit\"}"),
+        Ok(Err(e)) => to_jstring(&mut env, &error_json(&e)),
+        Err(_) => to_jstring(&mut env, &error_json("panic in nativeInit")),
     }
 }
 
@@ -800,8 +813,8 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeDispatch<'loc
 
     match result {
         Ok(Ok(json)) => to_jstring(&mut env, &json),
-        Ok(Err(e)) => to_jstring(&mut env, &format!("{{\"ok\":false,\"error\":\"{e}\"}}")),
-        Err(_) => to_jstring(&mut env, "{\"ok\":false,\"error\":\"panic in nativeDispatch\"}"),
+        Ok(Err(e)) => to_jstring(&mut env, &error_json(&e)),
+        Err(_) => to_jstring(&mut env, &error_json("panic in nativeDispatch")),
     }
 }
 
@@ -820,8 +833,8 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeDispatchLite<
 
     match result {
         Ok(Ok(json)) => to_jstring(&mut env, &json),
-        Ok(Err(e)) => to_jstring(&mut env, &format!("{{\"ok\":false,\"error\":\"{e}\"}}")),
-        Err(_) => to_jstring(&mut env, "{\"ok\":false,\"error\":\"panic in nativeDispatchLite\"}"),
+        Ok(Err(e)) => to_jstring(&mut env, &error_json(&e)),
+        Err(_) => to_jstring(&mut env, &error_json("panic in nativeDispatchLite")),
     }
 }
 

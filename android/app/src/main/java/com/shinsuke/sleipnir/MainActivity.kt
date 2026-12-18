@@ -542,7 +542,10 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             "restore_closed_tab" -> dispatchAndRender("restore_closed_tab", reloadTab = true)
             "next_tab" -> switchRelativeTab(1, persist = false)
             "prev_tab" -> switchRelativeTab(-1, persist = false)
-            "commit_tab_state" -> RustBridge.dispatchLite("save_state")
+            "commit_tab_state" -> {
+                webViewPool.saveScrollPositions()
+                RustBridge.dispatchLite("save_state")
+            }
             "go_back" -> {
                 val wv = webViewPool.getCurrentWebView()
                 if (wv != null && wv.canGoBack()) wv.goBack()
@@ -858,12 +861,20 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             try {
                 val maxBytes = 10 * 1024 * 1024
                 val json = contentResolver.openInputStream(uri)?.use { input ->
-                    val bytes = input.readNBytes(maxBytes + 1)
-                    if (bytes.size > maxBytes) {
-                        Toast.makeText(this, "ファイルが大きすぎます (上限10MB)", Toast.LENGTH_LONG).show()
-                        return
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) {
+                            Toast.makeText(this, "ファイルが大きすぎます (上限10MB)", Toast.LENGTH_LONG).show()
+                            return
+                        }
+                        out.write(buf, 0, n)
                     }
-                    String(bytes, Charsets.UTF_8)
+                    out.toString(Charsets.UTF_8.name())
                 }
                 if (!json.isNullOrBlank()) {
                     val out = RustBridge.dispatch(

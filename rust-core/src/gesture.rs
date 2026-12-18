@@ -260,7 +260,7 @@ pub fn recognize_sleipnir_gesture(
     let mut pattern = quantize_pattern(points_flat, sensitivity);
     if pattern == "UD" && view_h_dp > 100.0 {
         let ey = points_flat[points_flat.len() - 1];
-        if ey >= view_h_dp * 0.94 {
+        if ey >= view_h_dp * 0.90 {
             pattern = "UD_BOTTOM".to_string();
         }
     }
@@ -318,11 +318,11 @@ fn detect_corner_diagonal(points_flat: &[f32], view_w_dp: f32, view_h_dp: f32) -
         total_len += ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
         i += 2;
     }
-    if total_len <= 0.0 || (direct_len / total_len) < 0.85 {
+    if total_len <= 0.0 || (direct_len / total_len) < 0.92 {
         return None;
     }
 
-    let corner_dp = (view_w_dp.min(view_h_dp) * 0.22).clamp(44.0, 64.0);
+    let corner_dp = (view_w_dp.min(view_h_dp) * 0.16).clamp(36.0, 48.0);
     let min_travel = 65.0;
 
     // Bottom-left corner -> Top-right (Enter Fullscreen)
@@ -350,8 +350,6 @@ fn detect_clockwise_circles(points_flat: &[f32]) -> Option<&'static str> {
     let mut max_x = f32::MIN;
     let mut min_y = f32::MAX;
     let mut max_y = f32::MIN;
-    let mut sum_x = 0.0_f32;
-    let mut sum_y = 0.0_f32;
     let count = points_flat.len() / 2;
 
     for i in 0..count {
@@ -361,8 +359,6 @@ fn detect_clockwise_circles(points_flat: &[f32]) -> Option<&'static str> {
         max_x = max_x.max(x);
         min_y = min_y.min(y);
         max_y = max_y.max(y);
-        sum_x += x;
-        sum_y += y;
     }
 
     let width = max_x - min_x;
@@ -371,8 +367,9 @@ fn detect_clockwise_circles(points_flat: &[f32]) -> Option<&'static str> {
         return None;
     }
 
-    let cx = sum_x / count as f32;
-    let cy = sum_y / count as f32;
+    // Use bounding-box center so uneven drawing speed doesn't skew centroid angle
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
 
     // Accumulate signed angle around centroid (screen coords: +x right, +y down => clockwise is positive delta)
     let mut total_angle = 0.0_f32;
@@ -406,12 +403,12 @@ fn detect_clockwise_circles(points_flat: &[f32]) -> Option<&'static str> {
     let max_gap = (width.max(height) * 0.70).max(55.0);
     let is_closed = close_dist_sq <= max_gap * max_gap;
 
-    // M-1: Require >= 620 deg for 2-loop circle (avoid 1.5 loops triggering) and closed endpoints
+    // Eliminate 480..620 deg dead-zone so an over-rotated circle never falls through to DRDR
     if deg >= 620.0 && is_closed {
         return Some("CIRCLE2");
     }
 
-    if (290.0..=480.0).contains(&deg) && is_closed {
+    if deg >= 290.0 && is_closed {
         return Some("CIRCLE");
     }
 

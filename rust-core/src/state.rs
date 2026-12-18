@@ -144,20 +144,33 @@ impl Default for BrowserState {
 
 impl BrowserState {
     pub fn load_from_path(path: &Path) -> Self {
+        Self::load_from_path_detailed(path).0
+    }
+
+    /// Returns `(state, needs_persist, loaded_from_primary)`.
+    /// Avoids overwriting a valid `.bak` when recovering from a corrupted primary `state.json`.
+    pub fn load_from_path_detailed(path: &Path) -> (Self, bool, bool) {
         let bak_path = path.with_extension("json.bak");
         let tmp_path = path.with_extension("json.tmp");
-        for candidate in [path, &bak_path, &tmp_path] {
+        let candidates = [(path, true), (&bak_path, false), (&tmp_path, false)];
+        for (candidate, is_primary) in candidates {
             if let Ok(content) = fs::read_to_string(candidate) {
                 if let Ok(mut parsed) = serde_json::from_str::<BrowserState>(&content) {
+                    let prev_ver = parsed.settings.gesture_map_version;
                     parsed.ensure_invariants();
-                    return parsed;
+                    let migrated = prev_ver < CURRENT_GESTURE_MAP_VERSION;
+                    return (parsed, migrated || !is_primary, is_primary);
                 }
             }
         }
-        Self::default()
+        (Self::default(), false, false)
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<(), String> {
+        self.save_to_path_with_backup(path, true)
+    }
+
+    pub fn save_to_path_with_backup(&self, path: &Path, update_backup: bool) -> Result<(), String> {
         let mut persisted = self.clone();
         // Exclude incognito tabs from disk persistence
         persisted.tabs.retain(|t| !t.is_incognito);
@@ -181,7 +194,7 @@ impl BrowserState {
                 .map_err(|e| format!("sync tmp state failed: {e}"))?;
         }
 
-        if path.exists() {
+        if update_backup && path.exists() {
             let _ = fs::copy(path, &bak_path);
         }
 

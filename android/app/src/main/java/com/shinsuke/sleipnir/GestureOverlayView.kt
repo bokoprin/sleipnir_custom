@@ -66,6 +66,7 @@ class GestureOverlayView(
     // Edge continuous tab switching state
     private var continuousDir = 0 // 1 = next_tab (swiped left), -1 = prev_tab (swiped right)
     private var continuousFiredOnce = false
+    private var lastContinuousAction = ""
     private var continuousSessionGen = 0
     private val continuousHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val continuousRunnable = object : Runnable {
@@ -78,6 +79,7 @@ class GestureOverlayView(
             val act = if (continuousDir > 0) "next_tab" else "prev_tab"
             val lbl = if (continuousDir > 0) "次のタブ" else "前のタブ"
             continuousFiredOnce = true
+            lastContinuousAction = act
             currentAction = act
             currentLabel = lbl
             currentPattern = if (continuousDir > 0) "L" else "R"
@@ -227,12 +229,23 @@ class GestureOverlayView(
         super.onDetachedFromWindow()
     }
 
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) {
+            cancelAllGestures()
+        }
+    }
+
     fun cancelAllGestures() {
+        val shouldCommit = continuousFiredOnce
         stopContinuousSwitch()
         clearFlashHud()
         resetTracking(keepDedicated = false)
         multiTouchAborted = false
         overflowAborted = false
+        if (shouldCommit) {
+            onGestureAction("commit_tab_state", "")
+        }
     }
 
     private fun stopContinuousSwitch() {
@@ -240,6 +253,7 @@ class GestureOverlayView(
         continuousHandler.removeCallbacks(continuousRunnable)
         continuousDir = 0
         continuousFiredOnce = false
+        lastContinuousAction = ""
     }
 
     private fun recognizeWithBounds(): GestureRecognitionResult {
@@ -313,7 +327,7 @@ class GestureOverlayView(
                 }
 
                 if (gestureCaptured) {
-                    if (added) updateRecognition()
+                    if (added && !continuousFiredOnce) updateRecognition()
                     // H-2: If waiting for continuous tab switch before first fire, cancel timer if gesture changed shape or reversed
                     if (continuousDir != 0 && !continuousFiredOnce) {
                         val dxNow = x - startX
@@ -392,14 +406,13 @@ class GestureOverlayView(
                 }
                 if (gestureCaptured) {
                     val wasContinuousFired = continuousFiredOnce
-                    val lastContinuousAct = currentAction
+                    val savedContinuousAct = lastContinuousAction
                     val res = recognizeWithBounds()
                     val wasDedicated = dedicatedMode
                     val hadSeenS = seenS
                     resetTracking(keepDedicated = false)
                     if (wasContinuousFired) {
-                        // L-1: Save last action before resetTracking clears currentAction
-                        triggerFlashHud(lastContinuousAct.takeIf { it != "none" } ?: res.action)
+                        triggerFlashHud(savedContinuousAct.takeIf { it.isNotEmpty() } ?: res.action)
                         onGestureAction("commit_tab_state", "")
                     } else if (!isBlockedFallbackClose(res, hadSeenS) && res.action != "none" && res.pattern.isNotEmpty()) {
                         triggerFlashHud(res.action)
@@ -426,6 +439,9 @@ class GestureOverlayView(
                         resetTracking(keepDedicated = false)
                         triggerFlashHud(res.action)
                         onGestureAction(res.action, res.label)
+                        if (res.action == "next_tab" || res.action == "prev_tab") {
+                            onGestureAction("commit_tab_state", "")
+                        }
                         return true
                     }
                 }
@@ -433,13 +449,17 @@ class GestureOverlayView(
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                val shouldCommit = continuousFiredOnce
                 multiTouchAborted = false
                 overflowAborted = false
-                if (gestureCaptured) {
-                    resetTracking(keepDedicated = false)
+                val wasCaptured = gestureCaptured
+                resetTracking(keepDedicated = false)
+                if (shouldCommit) {
+                    onGestureAction("commit_tab_state", "")
+                }
+                if (wasCaptured) {
                     return true
                 }
-                resetTracking(keepDedicated = false)
             }
         }
 
@@ -451,7 +471,7 @@ class GestureOverlayView(
         parent?.requestDisallowInterceptTouchEvent(true)
         val now = SystemClock.uptimeMillis()
         val cancelEv = MotionEvent.obtain(
-            now,
+            currentEv.downTime,
             now,
             MotionEvent.ACTION_CANCEL,
             currentEv.x,

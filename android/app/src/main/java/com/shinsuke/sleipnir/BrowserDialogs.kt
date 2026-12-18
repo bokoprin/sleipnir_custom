@@ -26,6 +26,7 @@ import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import java.util.Locale
 import kotlin.math.roundToInt
 
 object BrowserDialogs {
@@ -680,11 +681,15 @@ object BrowserDialogs {
                 row.addView(clickArea, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
                 val isChecked = curSnap.settings.gestureToggles[item.key] ?: true
+                var suppressToggle = false
                 val sw = Switch(context).apply {
                     this.isChecked = isChecked
                     setOnCheckedChangeListener { buttonView, checked ->
+                        if (suppressToggle) return@setOnCheckedChangeListener
                         if (!onSetToggle(item.key, checked)) {
+                            suppressToggle = true
                             buttonView.isChecked = !checked
+                            suppressToggle = false
                         }
                     }
                 }
@@ -730,9 +735,22 @@ object BrowserDialogs {
                         text = actionLabel(act)
                         textSize = 13.5f
                         setTextColor(Color.parseColor("#8D969E"))
+                        setPadding(0, 0, (12 * d).toInt(), 0)
+                    }
+                    val delBtn = TextView(context).apply {
+                        text = "削除"
+                        textSize = 13f
+                        setTextColor(Color.parseColor("#FF7070"))
+                        setPadding((8 * d).toInt(), (4 * d).toInt(), (4 * d).toInt(), (4 * d).toInt())
+                        setOnClickListener {
+                            if (onSetMapping(pat, "none")) {
+                                rebuildScreen()
+                            }
+                        }
                     }
                     cRow.addView(pTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
                     cRow.addView(aTv)
+                    cRow.addView(delBtn)
                     listContainer.addView(cRow)
 
                     val div = View(context).apply { setBackgroundColor(Color.parseColor("#24292E")) }
@@ -745,23 +763,29 @@ object BrowserDialogs {
                 orientation = LinearLayout.VERTICAL
                 setPadding((16 * d).toInt(), (14 * d).toInt(), (16 * d).toInt(), (20 * d).toInt())
             }
-            val curSens = curSnap.settings.gestureSensitivity
+            var lastSavedSens = curSnap.settings.gestureSensitivity
             val sensLabel = TextView(context).apply {
-                text = "ジェスチャー感度: ${"%.1f".format(curSens)}"
+                text = String.format(Locale.US, "ジェスチャー感度: %.1f", lastSavedSens)
                 setTextColor(Color.parseColor("#B0B8C0"))
                 textSize = 13.5f
             }
             footer.addView(sensLabel)
             val seek = SeekBar(context).apply {
                 max = 21
-                progress = ((curSens - 0.4f) * 10f).roundToInt().coerceIn(0, 21)
+                progress = ((lastSavedSens - 0.4f) * 10f).roundToInt().coerceIn(0, 21)
                 setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                     override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
-                        sensLabel.text = "ジェスチャー感度: ${"%.1f".format(0.4f + p * 0.1f)}"
+                        sensLabel.text = String.format(Locale.US, "ジェスチャー感度: %.1f", 0.4f + p * 0.1f)
                     }
                     override fun onStartTrackingTouch(sb: SeekBar?) {}
                     override fun onStopTrackingTouch(sb: SeekBar?) {
-                        onSetSensitivity(0.4f + progress * 0.1f)
+                        val nextSens = 0.4f + progress * 0.1f
+                        if (onSetSensitivity(nextSens)) {
+                            lastSavedSens = nextSens
+                        } else {
+                            progress = ((lastSavedSens - 0.4f) * 10f).roundToInt().coerceIn(0, 21)
+                            sensLabel.text = String.format(Locale.US, "ジェスチャー感度: %.1f", lastSavedSens)
+                        }
                     }
                 })
             }
@@ -786,10 +810,17 @@ object BrowserDialogs {
         }
 
         resetTv.setOnClickListener {
-            if (onResetDefaults()) {
-                rebuildScreen()
-                Toast.makeText(context, "ジェスチャ設定を初期化しました", Toast.LENGTH_SHORT).show()
-            }
+            AlertDialog.Builder(context)
+                .setTitle("ジェスチャ設定を初期化")
+                .setMessage("すべてのジェスチャー割り当て・ON/OFF・感度を初期設定に戻しますか？")
+                .setPositiveButton("初期化する") { _, _ ->
+                    if (onResetDefaults()) {
+                        rebuildScreen()
+                        Toast.makeText(context, "ジェスチャ設定を初期化しました", Toast.LENGTH_SHORT).show()
+                    }
+                }
+                .setNegativeButton("キャンセル", null)
+                .show()
         }
 
         rebuildScreen()
@@ -1011,7 +1042,7 @@ object BrowserDialogs {
                 statusTv.text = "軌跡が長すぎます。もう一度短く描いてください"
             } else if (pat.isNotEmpty()) {
                 val scopeHint = when {
-                    pat == "L" || pat == "R" -> "（通常時は画面端スワイプ / 専用モードで発動）"
+                    pat == "L" || pat == "R" -> "（画面どこでも水平スワイプ / 端保持で連続切替）"
                     pat.all { it == 'U' || it == 'D' } -> "（専用ジェスチャーモード限定で発動）"
                     else -> "（画面どこでも発動可能）"
                 }
@@ -1050,11 +1081,11 @@ object BrowserDialogs {
                     Toast.makeText(context, "先に枠内へジェスチャーを描いてください", Toast.LENGTH_SHORT).show()
                     return@setOnClickListener
                 }
-                val chosenAction = actions[spinner.selectedItemPosition].first
-                if (onSave(recordedPattern, chosenAction)) {
+                val chosen = actions.getOrNull(spinner.selectedItemPosition) ?: return@setOnClickListener
+                if (onSave(recordedPattern, chosen.first)) {
                     Toast.makeText(
                         context,
-                        "登録しました: ${GestureOverlayView.formatPatternArrows(recordedPattern)} → ${actions[spinner.selectedItemPosition].second}",
+                        "登録しました: ${GestureOverlayView.formatPatternArrows(recordedPattern)} → ${chosen.second}",
                         Toast.LENGTH_SHORT,
                     ).show()
                     dlg.dismiss()
