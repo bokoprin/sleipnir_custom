@@ -736,9 +736,12 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             onEditGestures = {
                 BrowserDialogs.showGestureConfigDialog(
                     context = this,
-                    snapshot = snapshot,
+                    getSnapshot = { snapshot },
                     onSetMapping = { pat, act ->
                         dispatchAndRender("set_gesture_mapping", mapOf("pattern" to pat, "action" to act))
+                    },
+                    onSetSensitivity = { sens ->
+                        dispatchAndRender("update_settings", mapOf("gesture_sensitivity" to sens))
                     },
                     onResetDefaults = { dispatchAndRender("reset_gesture_mappings") },
                 )

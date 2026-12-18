@@ -1,5 +1,8 @@
 package com.shinsuke.sleipnir
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -52,6 +55,11 @@ class GestureOverlayView(
     private var currentAction = "none"
     private var currentLabel = ""
 
+    // Post-trigger Sleipnir icon HUD flash & fade state
+    private var flashAction = ""
+    private var flashAlpha = 0f
+    private var flashAnimator: ValueAnimator? = null
+
     private val dedicatedBgPaint = Paint().apply {
         color = Color.argb(130, 0, 0, 0)
         style = Paint.Style.FILL
@@ -71,27 +79,38 @@ class GestureOverlayView(
         strokeJoin = Paint.Join.ROUND
     }
 
-    private val hudBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(220, 24, 28, 34)
+    private val hudShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(70, 0, 0, 0)
         style = Paint.Style.FILL
     }
 
-    private val hudBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#00B0FF")
-        style = Paint.Style.STROKE
-        strokeWidth = 1.5f * density
+    private val hudBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(235, 46, 46, 46)
+        style = Paint.Style.FILL
     }
 
-    private val hudTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val iconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 18f * scaledDensity
-        textAlign = Paint.Align.CENTER
-        isFakeBoldText = true
+        style = Paint.Style.FILL
     }
 
-    private val hudSubPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#80D8FF")
-        textSize = 13f * scaledDensity
+    private val iconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val iconCutoutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(46, 46, 46)
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+
+    private val hudLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(220, 220, 225, 232)
+        textSize = 12f * scaledDensity
         textAlign = Paint.Align.CENTER
     }
 
@@ -112,6 +131,44 @@ class GestureOverlayView(
             dedicatedMode = false
             invalidate()
         }
+    }
+
+    private fun triggerFlashHud(action: String) {
+        flashAnimator?.cancel()
+        flashAction = action
+        flashAlpha = 1f
+        val anim = ValueAnimator.ofFloat(1f, 1f, 0f).apply {
+            duration = 460L
+            addUpdateListener { va ->
+                flashAlpha = va.animatedValue as Float
+                invalidate()
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    if (flashAnimator === animation) {
+                        flashAction = ""
+                        flashAlpha = 0f
+                        flashAnimator = null
+                        invalidate()
+                    }
+                }
+                override fun onAnimationCancel(animation: Animator) {
+                    if (flashAnimator === animation) {
+                        flashAction = ""
+                        flashAlpha = 0f
+                        flashAnimator = null
+                    }
+                }
+            })
+        }
+        flashAnimator = anim
+        anim.start()
+    }
+
+    override fun onDetachedFromWindow() {
+        flashAnimator?.cancel()
+        flashAnimator = null
+        super.onDetachedFromWindow()
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -142,6 +199,7 @@ class GestureOverlayView(
                 currentLabel = ""
 
                 if (dedicatedMode) {
+                    flashAnimator?.cancel()
                     gestureCaptured = true
                     invalidate()
                     return true
@@ -149,7 +207,6 @@ class GestureOverlayView(
             }
 
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // Multi-touch (pinch zoom, etc.): abort gesture even if already captured
                 multiTouchAborted = true
                 resetTracking(keepDedicated = false)
                 return super.dispatchTouchEvent(ev)
@@ -183,19 +240,17 @@ class GestureOverlayView(
                 if (distSq > touchSlop * touchSlop) {
                     if (added) updateRecognition()
 
-                    // Only capture in normal browsing for:
-                    // 1) Assigned non-vertical compound gestures (e.g. DR, UR, UL, DL, DRU, CIRCLE, S)
                     val isVerticalOnly = currentPattern.isNotEmpty() && currentPattern.all { it == 'U' || it == 'D' }
                     val isAssignedCompound = (currentPattern == "S" || (currentPattern.length >= 2 && !isVerticalOnly)) &&
                         currentAction != "none"
 
-                    // 2) Edge horizontal TouchPaging swipe when WebView cannot scroll horizontally
                     val isEdgeHorizontalSwipe = startedAtEdge &&
                         abs(dx) >= swipeTriggerPx &&
                         abs(dx) > abs(dy) * 2.2f &&
                         !canScrollHorizontally(if (dx > 0) -1 else 1)
 
                     if (isAssignedCompound || isEdgeHorizontalSwipe) {
+                        flashAnimator?.cancel()
                         captureGestureAndCancelChild(ev)
                         invalidate()
                         return true
@@ -230,13 +285,13 @@ class GestureOverlayView(
                     val blockedFallbackClose = hadSeenS &&
                         (res.action == "close_tab" || res.action == "close_all_tabs")
                     if (!blockedFallbackClose && res.action != "none" && res.pattern.isNotEmpty()) {
+                        triggerFlashHud(res.action)
                         onGestureAction(res.action, res.label)
                     } else if (wasDedicated) {
                         invalidate()
                     }
                     return true
                 } else if (trackingPointer && pointsDp.size >= 8) {
-                    // M-1: Recognize gestures completed right on ACTION_UP
                     val res = RustBridge.recognizeGesture(pointsDp.toFloatArray())
                     val isVerticalOnly = res.pattern.isNotEmpty() && res.pattern.all { it == 'U' || it == 'D' }
                     val canTrigger = (res.pattern == "S" || (res.pattern.length >= 2 && !isVerticalOnly)) &&
@@ -246,6 +301,7 @@ class GestureOverlayView(
                     if (canTrigger && !blockedFallbackClose) {
                         captureGestureAndCancelChild(ev)
                         resetTracking(keepDedicated = false)
+                        triggerFlashHud(res.action)
                         onGestureAction(res.action, res.label)
                         return true
                     }
@@ -350,16 +406,208 @@ class GestureOverlayView(
 
         if (gestureCaptured) {
             canvas.drawPath(path, linePaint)
-            if (currentPattern.isNotEmpty()) {
-                val boxW = 220f * density
-                val boxH = 74f * density
-                val cx = width / 2f
-                val cy = height * 0.35f
-                val rect = RectF(cx - boxW / 2f, cy - boxH / 2f, cx + boxW / 2f, cy + boxH / 2f)
-                canvas.drawRoundRect(rect, 14f * density, 14f * density, hudBgPaint)
-                canvas.drawRoundRect(rect, 14f * density, 14f * density, hudBorderPaint)
-                canvas.drawText(currentLabel, cx, cy - 2f * density, hudTextPaint)
-                canvas.drawText(formatPatternArrows(currentPattern), cx, cy + 22f * density, hudSubPaint)
+            if (currentPattern.isNotEmpty() && currentAction != "none") {
+                drawSleipnirIconHud(canvas, currentAction, currentLabel, 1f)
+            }
+        } else if (flashAlpha > 0f && flashAction.isNotEmpty()) {
+            drawSleipnirIconHud(canvas, flashAction, "", flashAlpha)
+        }
+    }
+
+    private fun drawSleipnirIconHud(
+        canvas: Canvas,
+        action: String,
+        subLabel: String,
+        alphaFactor: Float,
+    ) {
+        val boxSize = 166f * density
+        val cx = width / 2f
+        val cy = height * 0.46f
+        val left = cx - boxSize / 2f
+        val top = cy - boxSize / 2f
+        val rect = RectF(left, top, left + boxSize, top + boxSize)
+
+        val a235 = (235 * alphaFactor).toInt().coerceIn(0, 255)
+        val a255 = (255 * alphaFactor).toInt().coerceIn(0, 255)
+        val a70 = (70 * alphaFactor).toInt().coerceIn(0, 255)
+
+        hudShadowPaint.alpha = a70
+        val shadowRect = RectF(left + 2f * density, top + 4f * density, left + boxSize + 2f * density, top + boxSize + 4f * density)
+        canvas.drawRoundRect(shadowRect, 4f * density, 4f * density, hudShadowPaint)
+
+        hudBoxPaint.alpha = a235
+        canvas.drawRoundRect(rect, 3f * density, 3f * density, hudBoxPaint)
+
+        iconFillPaint.alpha = a255
+        iconStrokePaint.alpha = a255
+        iconCutoutPaint.alpha = a255
+
+        val iconCy = if (subLabel.isNotEmpty()) cy - 8f * density else cy
+        drawActionVectorIcon(canvas, action, cx, iconCy, 86f * density)
+
+        if (subLabel.isNotEmpty()) {
+            hudLabelPaint.alpha = (220 * alphaFactor).toInt().coerceIn(0, 255)
+            canvas.drawText(subLabel, cx, top + boxSize - 12f * density, hudLabelPaint)
+        }
+    }
+
+    private fun drawActionVectorIcon(
+        canvas: Canvas,
+        action: String,
+        cx: Float,
+        cy: Float,
+        size: Float,
+    ) {
+        val half = size / 2f
+        when (action) {
+            "close_tab", "close_all_tabs" -> {
+                // Sleipnir torn tab card on left jagged edge + dark 'X' inside
+                val cardL = cx - half * 0.92f
+                val cardR = cx + half * 0.92f
+                val cardT = cy - half * 0.68f
+                val cardB = cy + half * 0.68f
+                val cardH = cardB - cardT
+                val jag = half * 0.22f
+
+                if (action == "close_all_tabs") {
+                    // Back card hint
+                    val off = 6f * density
+                    val back = RectF(cardL + off, cardT - off, cardR + off, cardB - off)
+                    iconStrokePaint.strokeWidth = 3.5f * density
+                    canvas.drawRoundRect(back, 3f * density, 3f * density, iconStrokePaint)
+                }
+
+                val cardPath = Path().apply {
+                    moveTo(cardL, cardT)
+                    lineTo(cardR - 3f * density, cardT)
+                    quadTo(cardR, cardT, cardR, cardT + 3f * density)
+                    lineTo(cardR, cardB - 3f * density)
+                    quadTo(cardR, cardB, cardR - 3f * density, cardB)
+                    lineTo(cardL, cardB)
+                    // Jagged torn left edge (6 zigzags)
+                    val steps = 6
+                    for (i in steps downTo 1) {
+                        val yMid = cardT + cardH * (i - 0.5f) / steps
+                        val yTop = cardT + cardH * (i - 1f) / steps
+                        lineTo(cardL + jag, yMid)
+                        lineTo(cardL, yTop)
+                    }
+                    close()
+                }
+                canvas.save()
+                canvas.rotate(4f, cx, cy)
+                canvas.drawPath(cardPath, iconFillPaint)
+
+                // Dark X inside the white card
+                val xCx = cx + half * 0.14f
+                val xS = half * 0.26f
+                iconCutoutPaint.strokeWidth = 7f * density
+                canvas.drawLine(xCx - xS, cy - xS, xCx + xS, cy + xS, iconCutoutPaint)
+                canvas.drawLine(xCx + xS, cy - xS, xCx - xS, cy + xS, iconCutoutPaint)
+                canvas.restore()
+            }
+
+            "focus_search", "find_in_page" -> {
+                // Sleipnir large white magnifying glass
+                val r = half * 0.56f
+                val glassCx = cx - half * 0.14f
+                val glassCy = cy - half * 0.14f
+                iconStrokePaint.strokeWidth = 9.5f * density
+                canvas.drawCircle(glassCx, glassCy, r, iconStrokePaint)
+                val startOffset = r * 0.72f
+                val endOffset = half * 0.95f
+                canvas.drawLine(
+                    glassCx + startOffset,
+                    glassCy + startOffset,
+                    cx + endOffset * 0.85f,
+                    cy + endOffset * 0.85f,
+                    iconStrokePaint,
+                )
+            }
+
+            "go_back", "go_forward" -> {
+                val dir = if (action == "go_back") -1f else 1f
+                iconStrokePaint.strokeWidth = 9.5f * density
+                canvas.drawLine(cx - half * 0.75f, cy, cx + half * 0.75f, cy, iconStrokePaint)
+                val tipX = cx + dir * half * 0.75f
+                val wingX = tipX - dir * half * 0.48f
+                canvas.drawLine(wingX, cy - half * 0.48f, tipX, cy, iconStrokePaint)
+                canvas.drawLine(wingX, cy + half * 0.48f, tipX, cy, iconStrokePaint)
+            }
+
+            "next_tab", "prev_tab" -> {
+                val dir = if (action == "next_tab") 1f else -1f
+                iconStrokePaint.strokeWidth = 8.5f * density
+                for (offset in listOf(-half * 0.25f, half * 0.25f)) {
+                    val tipX = cx + offset + dir * half * 0.28f
+                    val baseX = cx + offset - dir * half * 0.22f
+                    canvas.drawLine(baseX, cy - half * 0.48f, tipX, cy, iconStrokePaint)
+                    canvas.drawLine(baseX, cy + half * 0.48f, tipX, cy, iconStrokePaint)
+                }
+            }
+
+            "reload", "restore_closed_tab" -> {
+                val r = half * 0.65f
+                val oval = RectF(cx - r, cy - r, cx + r, cy + r)
+                iconStrokePaint.strokeWidth = 9f * density
+                if (action == "reload") {
+                    canvas.drawArc(oval, -50f, 290f, false, iconStrokePaint)
+                    // Arrowhead at top-right
+                    val ax = cx + r * 0.68f
+                    val ay = cy - r * 0.72f
+                    canvas.drawLine(ax - 12f * density, ay + 2f * density, ax, ay, iconStrokePaint)
+                    canvas.drawLine(ax - 2f * density, ay - 12f * density, ax, ay, iconStrokePaint)
+                } else {
+                    canvas.drawArc(oval, 230f, -290f, false, iconStrokePaint)
+                    val ax = cx - r * 0.68f
+                    val ay = cy - r * 0.72f
+                    canvas.drawLine(ax + 12f * density, ay + 2f * density, ax, ay, iconStrokePaint)
+                    canvas.drawLine(ax + 2f * density, ay - 12f * density, ax, ay, iconStrokePaint)
+                }
+            }
+
+            "new_tab" -> {
+                iconStrokePaint.strokeWidth = 7f * density
+                val box = RectF(cx - half * 0.75f, cy - half * 0.62f, cx + half * 0.75f, cy + half * 0.62f)
+                canvas.drawRoundRect(box, 5f * density, 5f * density, iconStrokePaint)
+                val p = half * 0.36f
+                canvas.drawLine(cx - p, cy, cx + p, cy, iconStrokePaint)
+                canvas.drawLine(cx, cy - p, cx, cy + p, iconStrokePaint)
+            }
+
+            "scroll_top", "scroll_bottom" -> {
+                val dir = if (action == "scroll_top") -1f else 1f
+                iconStrokePaint.strokeWidth = 8.5f * density
+                val barY = cy + dir * half * 0.78f
+                canvas.drawLine(cx - half * 0.65f, barY, cx + half * 0.65f, barY, iconStrokePaint)
+                canvas.drawLine(cx, cy - half * 0.65f, cx, cy + half * 0.65f, iconStrokePaint)
+                val tipY = cy + dir * half * 0.65f
+                val wingY = tipY - dir * half * 0.42f
+                canvas.drawLine(cx - half * 0.42f, wingY, cx, tipY, iconStrokePaint)
+                canvas.drawLine(cx + half * 0.42f, wingY, cx, tipY, iconStrokePaint)
+            }
+
+            "show_tab_list" -> {
+                val cell = half * 0.38f
+                val gap = half * 0.14f
+                val total = cell * 3 + gap * 2
+                val sx = cx - total / 2f
+                val sy = cy - total / 2f
+                for (r in 0..2) {
+                    for (c in 0..2) {
+                        val l = sx + c * (cell + gap)
+                        val t = sy + r * (cell + gap)
+                        canvas.drawRect(l, t, l + cell, t + cell, iconFillPaint)
+                    }
+                }
+            }
+
+            "toggle_desktop_mode" -> {
+                iconStrokePaint.strokeWidth = 7f * density
+                val mon = RectF(cx - half * 0.8f, cy - half * 0.62f, cx + half * 0.8f, cy + half * 0.38f)
+                canvas.drawRoundRect(mon, 4f * density, 4f * density, iconStrokePaint)
+                canvas.drawLine(cx, cy + half * 0.38f, cx, cy + half * 0.72f, iconStrokePaint)
+                canvas.drawLine(cx - half * 0.4f, cy + half * 0.72f, cx + half * 0.4f, cy + half * 0.72f, iconStrokePaint)
             }
         }
     }

@@ -2,15 +2,23 @@ package com.shinsuke.sleipnir
 
 import android.app.AlertDialog
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
 import android.text.InputType
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
+import android.widget.Spinner
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -455,8 +463,9 @@ object BrowserDialogs {
 
     fun showGestureConfigDialog(
         context: Context,
-        snapshot: BrowserSnapshot,
+        getSnapshot: () -> BrowserSnapshot,
         onSetMapping: (String, String) -> Unit,
+        onSetSensitivity: (Float) -> Unit,
         onResetDefaults: () -> Unit,
     ) {
         val actions = listOf(
@@ -477,32 +486,296 @@ object BrowserDialogs {
             "focus_search" to "検索 / URL入力",
             "none" to "未割り当て",
         )
-        val knownPatterns = linkedSetOf(
-            "DR", "DRU", "DRDR", "UR", "UL", "DL", "L", "R", "CIRCLE", "S", "UD", "DU",
-        )
-        knownPatterns.addAll(snapshot.settings.gestureMap.keys)
-        val entries = knownPatterns.sorted().map { pat ->
-            pat to (snapshot.settings.gestureMap[pat] ?: "none")
-        }
-        val labels = entries.map { (pat, act) ->
-            val ja = actions.firstOrNull { it.first == act }?.second ?: act
-            "${GestureOverlayView.formatPatternArrows(pat)} ($pat)  →  $ja"
-        }.toTypedArray()
 
-        AlertDialog.Builder(context)
-            .setTitle("ジェスチャー割り当て")
-            .setItems(labels) { _, idx ->
-                val pat = entries[idx].first
-                val actNames = actions.map { it.second }.toTypedArray()
-                AlertDialog.Builder(context)
-                    .setTitle("${GestureOverlayView.formatPatternArrows(pat)} ($pat)")
-                    .setItems(actNames) { _, aIdx ->
-                        onSetMapping(pat, actions[aIdx].first)
-                    }
-                    .show()
+        val d = context.resources.displayMetrics.density
+        val snapshot = getSnapshot()
+
+        val root = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((16 * d).toInt(), (10 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
+        }
+
+        // Sensitivity slider
+        val curSens = snapshot.settings.gestureSensitivity
+        val sensLabel = TextView(context).apply {
+            text = "ジェスチャー感度: ${"%.1f".format(curSens)} (大きいほど短い動きで反応)"
+            setPadding(0, (4 * d).toInt(), 0, (4 * d).toInt())
+        }
+        root.addView(sensLabel)
+        val seek = SeekBar(context).apply {
+            max = 21 // 0.4 .. 2.5 in 0.1 steps
+            progress = ((curSens - 0.4f) * 10f).toInt().coerceIn(0, 21)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar?, p: Int, fromUser: Boolean) {
+                    val v = 0.4f + p * 0.1f
+                    sensLabel.text = "ジェスチャー感度: ${"%.1f".format(v)} (大きいほど短い動きで反応)"
+                }
+                override fun onStartTrackingTouch(sb: SeekBar?) {}
+                override fun onStopTrackingTouch(sb: SeekBar?) {
+                    val v = 0.4f + progress * 0.1f
+                    onSetSensitivity(v)
+                }
+            })
+        }
+        root.addView(seek)
+
+        val drawBtn = Button(context).apply {
+            text = "＋ ジェスチャーを描いて設定"
+        }
+        root.addView(drawBtn, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ).apply { topMargin = (8 * d).toInt(); bottomMargin = (8 * d).toInt() })
+
+        val listContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val scroll = ScrollView(context).apply {
+            addView(listContainer)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            (280 * d).toInt(),
+        ))
+
+        lateinit var parentDlg: AlertDialog
+
+        fun rebuildList() {
+            listContainer.removeAllViews()
+            val curSnap = getSnapshot()
+            val knownPatterns = linkedSetOf(
+                "DR", "DRU", "DRDR", "UR", "UL", "DL", "L", "R", "CIRCLE", "S", "UD", "DU",
+            )
+            knownPatterns.addAll(curSnap.settings.gestureMap.keys)
+            val entries = knownPatterns.sorted().map { pat ->
+                pat to (curSnap.settings.gestureMap[pat] ?: "none")
             }
-            .setNeutralButton("初期設定に戻す") { _, _ -> onResetDefaults() }
+            for ((pat, act) in entries) {
+                val ja = actions.firstOrNull { it.first == act }?.second ?: act
+                val rowBtn = Button(context).apply {
+                    text = "${GestureOverlayView.formatPatternArrows(pat)} ($pat)  →  $ja"
+                    gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                    isAllCaps = false
+                    setOnClickListener {
+                        val actNames = actions.map { it.second }.toTypedArray()
+                        val curIdx = actions.indexOfFirst { it.first == act }.coerceAtLeast(0)
+                        AlertDialog.Builder(context)
+                            .setTitle("${GestureOverlayView.formatPatternArrows(pat)} ($pat)")
+                            .setSingleChoiceItems(actNames, curIdx) { d2, aIdx ->
+                                onSetMapping(pat, actions[aIdx].first)
+                                rebuildList()
+                                d2.dismiss()
+                            }
+                            .setNegativeButton("キャンセル", null)
+                            .show()
+                    }
+                }
+                listContainer.addView(rowBtn)
+            }
+        }
+
+        rebuildList()
+
+        drawBtn.setOnClickListener {
+            showDrawGestureDialog(context, actions) { pat, act ->
+                onSetMapping(pat, act)
+                rebuildList()
+            }
+        }
+
+        parentDlg = AlertDialog.Builder(context)
+            .setTitle("ジェスチャー設定")
+            .setView(root)
+            .setNeutralButton("初期設定に戻す") { _, _ ->
+                onResetDefaults()
+                Toast.makeText(context, "ジェスチャーを初期設定に戻しました", Toast.LENGTH_SHORT).show()
+            }
             .setNegativeButton("閉じる", null)
-            .show()
+            .create()
+        parentDlg.show()
+    }
+
+    private fun showDrawGestureDialog(
+        context: Context,
+        actions: List<Pair<String, String>>,
+        onSave: (pattern: String, action: String) -> Unit,
+    ) {
+        val d = context.resources.displayMetrics.density
+        var recordedPattern = ""
+
+        val box = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding((16 * d).toInt(), (12 * d).toInt(), (16 * d).toInt(), (8 * d).toInt())
+        }
+
+        val statusTv = TextView(context).apply {
+            text = "下の枠内に好きなジェスチャーを指で描いてください"
+            gravity = Gravity.CENTER
+            setPadding(0, 0, 0, (8 * d).toInt())
+        }
+        box.addView(statusTv)
+
+        val pad = GestureRecorderView(context) { pat, label ->
+            recordedPattern = pat
+            statusTv.text = if (pat.isNotEmpty()) {
+                "認識パターン: ${GestureOverlayView.formatPatternArrows(pat)} ($pat)\n現在の割り当て: $label"
+            } else {
+                "認識できませんでした。もう少し大きくはっきり描いてください"
+            }
+        }
+        val padSize = (220 * d).toInt()
+        box.addView(pad, LinearLayout.LayoutParams(padSize, padSize))
+
+        val actionLabel = TextView(context).apply {
+            text = "割り当てる動作:"
+            setPadding(0, (10 * d).toInt(), 0, (4 * d).toInt())
+        }
+        box.addView(actionLabel, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        val spinner = Spinner(context).apply {
+            adapter = ArrayAdapter(
+                context,
+                android.R.layout.simple_spinner_dropdown_item,
+                actions.map { it.second },
+            )
+        }
+        box.addView(spinner, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+        ))
+
+        val dlg = AlertDialog.Builder(context)
+            .setTitle("ジェスチャーを描いて登録")
+            .setView(box)
+            .setPositiveButton("登録", null)
+            .setNegativeButton("キャンセル", null)
+            .create()
+
+        dlg.setOnShowListener {
+            dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                if (recordedPattern.isEmpty()) {
+                    Toast.makeText(context, "先に枠内へジェスチャーを描いてください", Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val chosenAction = actions[spinner.selectedItemPosition].first
+                onSave(recordedPattern, chosenAction)
+                Toast.makeText(
+                    context,
+                    "登録しました: ${GestureOverlayView.formatPatternArrows(recordedPattern)} → ${actions[spinner.selectedItemPosition].second}",
+                    Toast.LENGTH_SHORT,
+                ).show()
+                dlg.dismiss()
+            }
+        }
+        dlg.show()
+    }
+
+    private class GestureRecorderView(
+        context: Context,
+        private val onRecognized: (pattern: String, currentLabel: String) -> Unit,
+    ) : View(context) {
+
+        private val d = resources.displayMetrics.density
+        private val minSampleSq = (6f * d) * (6f * d)
+        private val path = Path()
+        private val pointsDp = ArrayList<Float>(128)
+        private var activePointerId = MotionEvent.INVALID_POINTER_ID
+        private var aborted = false
+        private var lastX = 0f
+        private var lastY = 0f
+
+        private val bgPaint = Paint().apply {
+            color = Color.parseColor("#22262C")
+            style = Paint.Style.FILL
+        }
+        private val borderPaint = Paint().apply {
+            color = Color.parseColor("#00B0FF")
+            style = Paint.Style.STROKE
+            strokeWidth = 2f * d
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.parseColor("#00E5FF")
+            style = Paint.Style.STROKE
+            strokeWidth = 5f * d
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
+            canvas.drawRect(1f * d, 1f * d, width - 1f * d, height - 1f * d, borderPaint)
+            canvas.drawPath(path, strokePaint)
+        }
+
+        override fun onTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    activePointerId = ev.getPointerId(0)
+                    aborted = false
+                    path.reset()
+                    pointsDp.clear()
+                    lastX = ev.x
+                    lastY = ev.y
+                    path.moveTo(lastX, lastY)
+                    pointsDp.add(lastX / d)
+                    pointsDp.add(lastY / d)
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    aborted = true
+                    path.reset()
+                    pointsDp.clear()
+                    invalidate()
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (aborted) return true
+                    val idx = ev.findPointerIndex(activePointerId)
+                    if (idx < 0) return true
+                    val x = ev.getX(idx)
+                    val y = ev.getY(idx)
+                    val dx = x - lastX
+                    val dy = y - lastY
+                    if (dx * dx + dy * dy >= minSampleSq && pointsDp.size < 512) {
+                        path.lineTo(x, y)
+                        lastX = x
+                        lastY = y
+                        pointsDp.add(x / d)
+                        pointsDp.add(y / d)
+                        invalidate()
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!aborted) {
+                        val idx = ev.findPointerIndex(activePointerId)
+                        if (idx >= 0 && pointsDp.size < 512) {
+                            val x = ev.getX(idx)
+                            val y = ev.getY(idx)
+                            path.lineTo(x, y)
+                            pointsDp.add(x / d)
+                            pointsDp.add(y / d)
+                        }
+                        val res = RustBridge.recognizeGesture(pointsDp.toFloatArray())
+                        onRecognized(res.pattern, res.label)
+                        invalidate()
+                    }
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    return true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    aborted = false
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
+                    return true
+                }
+            }
+            return super.onTouchEvent(ev)
+        }
     }
 }
