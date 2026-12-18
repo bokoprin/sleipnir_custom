@@ -11,9 +11,5 @@
 ## 2. Git 管理
 - 変更は意味のある単位で `git add` / `git commit` しながら進める。
 
-## 3. Codex CLI レビュー
-- 実装・修正の完了後は毎回 `codex` CLI（`gpt-6.3-astra` / `model_reasoning_effort="medium"`）にコードレビューを依頼する。
-- 重要な指摘事項は修正し、`cargo test` と `build-apk.ps1` を再実行して検証する。
-
-## 4. Google Drive への APK 配置
-- ビルドした最新版 APK は Google Drive の `android` フォルダ（ID: `1K8kJPkciawBOrhDod8JE4IX00fbhdLVt`）にアップロードする。
+## 3. Google Drive への APK 配置（Android アプリ作成・更新時のみ）
+- Android アプリを作成・更新して APK をビルドしたときのみ、最新版 APK を Google Drive の `android` フォルダ（ID: `1K8kJPkciawBOrhDod8JE4IX00fbhdLVt`）にアップロードする。
