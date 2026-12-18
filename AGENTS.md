@@ -13,3 +13,4 @@
 
 ## 3. Google Drive への APK 配置（Android アプリ作成・更新時のみ）
 - Android アプリを作成・更新して APK をビルドしたときのみ、最新版 APK を Google Drive の `android` フォルダ（ID: `1K8kJPkciawBOrhDod8JE4IX00fbhdLVt`）にアップロードする。
+- 新しいバージョンの APK をアップロードする際は、同じアプリの以前バージョンの APK を削除（ゴミ箱移動）する。

@@ -470,22 +470,25 @@ object BrowserDialogs {
         val key: String,
         val title: String,
         val subtitle: String,
+        val patterns: List<String>,
     )
 
     private val OFFICIAL_12_GESTURES = listOf(
-        SleipnirGestureItem("swipe_tab", "左右スワイプ", "TouchPaging (タブの切り替え)"),
-        SleipnirGestureItem("edge_continuous_tab", "画面外から左右スワイプ", "タブを連続して切り替え"),
-        SleipnirGestureItem("back_forward", "上→左／上→右", "戻る／進む"),
-        SleipnirGestureItem("close_tab", "L字 (下→右)", "タブを閉じる"),
-        SleipnirGestureItem("close_all_tabs", "L字を2回", "すべてのタブを閉じる"),
-        SleipnirGestureItem("restore_tab", "U字", "閉じたタブを復元"),
-        SleipnirGestureItem("new_tab", "逆L字 (下→左)", "新規タブ"),
-        SleipnirGestureItem("reload", "時計回りの円", "ページを更新"),
-        SleipnirGestureItem("reload_group", "時計回りの円を2周", "タブグループごと更新"),
-        SleipnirGestureItem("open_bookmarks", "上→下で画面外まで", "ブックマーク画面を開く"),
-        SleipnirGestureItem("focus_search", "ジグザグのS字", "検索"),
-        SleipnirGestureItem("toggle_fullscreen", "左下／右上の角から対角線", "全画面／全画面を解除"),
+        SleipnirGestureItem("swipe_tab", "左右スワイプ", "TouchPaging (タブの切り替え)", listOf("L", "R")),
+        SleipnirGestureItem("edge_continuous_tab", "画面外から左右スワイプ", "タブを連続して切り替え", emptyList()),
+        SleipnirGestureItem("back_forward", "上→左／上→右", "戻る／進む", listOf("UL", "UR")),
+        SleipnirGestureItem("close_tab", "L字 (下→右)", "タブを閉じる", listOf("DR")),
+        SleipnirGestureItem("close_all_tabs", "L字を2回", "すべてのタブを閉じる", listOf("DRDR")),
+        SleipnirGestureItem("restore_tab", "U字", "閉じたタブを復元", listOf("DRU")),
+        SleipnirGestureItem("new_tab", "逆L字 (下→左)", "新規タブ", listOf("DL")),
+        SleipnirGestureItem("reload", "時計回りの円", "ページを更新", listOf("CIRCLE")),
+        SleipnirGestureItem("reload_group", "時計回りの円を2周", "タブグループごと更新", listOf("CIRCLE2")),
+        SleipnirGestureItem("open_bookmarks", "上→下で画面外まで", "ブックマーク画面を開く", listOf("UD_BOTTOM")),
+        SleipnirGestureItem("focus_search", "ジグザグのS字", "検索", listOf("S")),
+        SleipnirGestureItem("toggle_fullscreen", "左下／右上の角から対角線", "全画面／全画面を解除", listOf("DIAG_TR", "DIAG_BL")),
     )
+
+    private val OFFICIAL_PATTERN_SET = OFFICIAL_12_GESTURES.flatMap { it.patterns }.toSet()
 
     fun showGestureConfigDialog(
         context: Context,
@@ -578,6 +581,43 @@ object BrowserDialogs {
         scroll.addView(listContainer)
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
 
+        fun actionLabel(actionKey: String): String =
+            actions.firstOrNull { it.first == actionKey }?.second ?: actionKey
+
+        fun formatDynamicSubtitle(item: SleipnirGestureItem, snap: BrowserSnapshot): String {
+            if (item.patterns.isEmpty()) return item.subtitle
+            val mapped = item.patterns.map { pat ->
+                actionLabel(snap.settings.gestureMap[pat] ?: "none")
+            }
+            return mapped.joinToString("／") + "  (タップで変更)"
+        }
+
+        fun showActionPicker(pat: String, title: String, onDone: () -> Unit) {
+            val curAct = getSnapshot().settings.gestureMap[pat] ?: "none"
+            val actNames = actions.map { it.second }.toTypedArray()
+            val curIdx = actions.indexOfFirst { it.first == curAct }.coerceAtLeast(0)
+            AlertDialog.Builder(context)
+                .setTitle(title)
+                .setSingleChoiceItems(actNames, curIdx) { d2, aIdx ->
+                    if (onSetMapping(pat, actions[aIdx].first)) {
+                        onDone()
+                        d2.dismiss()
+                    }
+                }
+                .setNegativeButton("キャンセル", null)
+                .show()
+        }
+
+        fun patternShortName(pat: String): String = when (pat) {
+            "L" -> "左スワイプ (L)"
+            "R" -> "右スワイプ (R)"
+            "UL" -> "上→左 (UL)"
+            "UR" -> "上→右 (UR)"
+            "DIAG_TR" -> "左下角→右上 (対角線)"
+            "DIAG_BL" -> "右上角→左下 (対角線)"
+            else -> "${GestureOverlayView.formatPatternArrows(pat)} ($pat)"
+        }
+
         fun rebuildScreen() {
             listContainer.removeAllViews()
             val curSnap = getSnapshot()
@@ -588,8 +628,36 @@ object BrowserDialogs {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding((16 * d).toInt(), (12 * d).toInt(), (16 * d).toInt(), (12 * d).toInt())
                 }
+                val clickArea = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        when (item.patterns.size) {
+                            0 -> Toast.makeText(context, "連続タブ切替専用です（右のスイッチでON/OFF）", Toast.LENGTH_SHORT).show()
+                            1 -> {
+                                val pat = item.patterns[0]
+                                showActionPicker(pat, item.title) { rebuildScreen() }
+                            }
+                            else -> {
+                                val labels = item.patterns.map { pat ->
+                                    "${patternShortName(pat)}: ${actionLabel(getSnapshot().settings.gestureMap[pat] ?: "none")}"
+                                }.toTypedArray()
+                                AlertDialog.Builder(context)
+                                    .setTitle("${item.title} - 変更する動作を選択")
+                                    .setItems(labels) { _, idx ->
+                                        val pat = item.patterns[idx]
+                                        showActionPicker(pat, patternShortName(pat)) { rebuildScreen() }
+                                    }
+                                    .setNegativeButton("キャンセル", null)
+                                    .show()
+                            }
+                        }
+                    }
+                }
                 val iconView = GestureGuideIconView(context, item.key)
-                row.addView(iconView, LinearLayout.LayoutParams((54 * d).toInt(), (54 * d).toInt()).apply {
+                clickArea.addView(iconView, LinearLayout.LayoutParams((54 * d).toInt(), (54 * d).toInt()).apply {
                     marginEnd = (16 * d).toInt()
                 })
 
@@ -602,13 +670,14 @@ object BrowserDialogs {
                     setTextColor(Color.parseColor("#E6EAEE"))
                 }
                 val subView = TextView(context).apply {
-                    text = item.subtitle
+                    text = formatDynamicSubtitle(item, curSnap)
                     textSize = 13f
                     setTextColor(Color.parseColor("#8D969E"))
                 }
                 textCol.addView(tView)
                 textCol.addView(subView)
-                row.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                clickArea.addView(textCol, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                row.addView(clickArea, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 
                 val isChecked = curSnap.settings.gestureToggles[item.key] ?: true
                 val sw = Switch(context).apply {
@@ -626,6 +695,49 @@ object BrowserDialogs {
                     setBackgroundColor(Color.parseColor("#24292E"))
                 }
                 listContainer.addView(divider, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * d).toInt().coerceAtLeast(1)))
+            }
+
+            // Custom patterns registered by the user (outside the official 12 gestures)
+            val customEntries = curSnap.settings.gestureMap.entries
+                .filter { !OFFICIAL_PATTERN_SET.contains(it.key) }
+                .sortedBy { it.key }
+            if (customEntries.isNotEmpty()) {
+                val header = TextView(context).apply {
+                    text = "カスタムジェスチャ（タップで変更／未割り当てで削除）"
+                    textSize = 12.5f
+                    setTextColor(Color.parseColor("#29B6F6"))
+                    setPadding((16 * d).toInt(), (14 * d).toInt(), (16 * d).toInt(), (6 * d).toInt())
+                }
+                listContainer.addView(header)
+                for ((pat, act) in customEntries) {
+                    val cRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding((16 * d).toInt(), (10 * d).toInt(), (16 * d).toInt(), (10 * d).toInt())
+                        isClickable = true
+                        setOnClickListener {
+                            showActionPicker(pat, "${GestureOverlayView.formatPatternArrows(pat)} ($pat)") {
+                                rebuildScreen()
+                            }
+                        }
+                    }
+                    val pTv = TextView(context).apply {
+                        text = "${GestureOverlayView.formatPatternArrows(pat)} ($pat)"
+                        textSize = 15f
+                        setTextColor(Color.parseColor("#E6EAEE"))
+                    }
+                    val aTv = TextView(context).apply {
+                        text = actionLabel(act)
+                        textSize = 13.5f
+                        setTextColor(Color.parseColor("#8D969E"))
+                    }
+                    cRow.addView(pTv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+                    cRow.addView(aTv)
+                    listContainer.addView(cRow)
+
+                    val div = View(context).apply { setBackgroundColor(Color.parseColor("#24292E")) }
+                    listContainer.addView(div, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (1 * d).toInt().coerceAtLeast(1)))
+                }
             }
 
             // Sensitivity + custom draw section at bottom

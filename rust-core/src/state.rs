@@ -47,6 +47,8 @@ pub struct ClosedTab {
     pub closed_at: u64,
 }
 
+pub const CURRENT_GESTURE_MAP_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -61,6 +63,8 @@ pub struct AppSettings {
     pub default_search_engine_id: String,
     pub homepage_url: String,
     pub gesture_map: HashMap<String, GestureAction>,
+    #[serde(default)]
+    pub gesture_map_version: u32,
     #[serde(default = "default_gesture_toggles")]
     pub gesture_toggles: HashMap<String, bool>,
 }
@@ -79,6 +83,7 @@ impl Default for AppSettings {
             default_search_engine_id: "google".to_string(),
             homepage_url: "https://www.google.com/".to_string(),
             gesture_map: default_gesture_map(),
+            gesture_map_version: CURRENT_GESTURE_MAP_VERSION,
             gesture_toggles: default_gesture_toggles(),
         }
     }
@@ -272,6 +277,12 @@ impl BrowserState {
         }
         self.settings.max_active_webviews = self.settings.max_active_webviews.clamp(2, 8);
         self.settings.gesture_sensitivity = self.settings.gesture_sensitivity.clamp(0.4, 2.5);
+        // Migrate legacy v1.0.0 gesture_map (where UL was ShowTabList, UR was NewTab, etc.)
+        // to the official Sleipnir 12-gesture defaults once.
+        if self.settings.gesture_map_version < CURRENT_GESTURE_MAP_VERSION {
+            self.settings.gesture_map = default_gesture_map();
+            self.settings.gesture_map_version = CURRENT_GESTURE_MAP_VERSION;
+        }
         for (pat, act) in default_gesture_map() {
             self.settings.gesture_map.entry(pat).or_insert(act);
         }
@@ -635,5 +646,33 @@ mod tests {
         let loaded = BrowserState::load_from_path(&path);
         assert!(!loaded.tabs.iter().any(|t| t.id == incog_id));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_legacy_gesture_map_migration_and_custom_preserved() {
+        let legacy_json = r#"{
+            "settings": {
+                "gesture_map": {
+                    "UL": "show_tab_list",
+                    "UR": "new_tab",
+                    "DL": "restore_closed_tab",
+                    "RL": "go_back",
+                    "LR": "go_forward"
+                }
+            }
+        }"#;
+        let mut st: BrowserState = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(st.settings.gesture_map_version, 0);
+        st.ensure_invariants();
+        assert_eq!(st.settings.gesture_map_version, CURRENT_GESTURE_MAP_VERSION);
+        assert_eq!(st.settings.gesture_map.get("UL"), Some(&GestureAction::GoBack));
+        assert_eq!(st.settings.gesture_map.get("UR"), Some(&GestureAction::GoForward));
+        assert_eq!(st.settings.gesture_map.get("DL"), Some(&GestureAction::NewTab));
+        assert!(!st.settings.gesture_map.contains_key("RL"));
+
+        // After migration, user customization to UL must be preserved across ensure_invariants()
+        st.settings.gesture_map.insert("UL".to_string(), GestureAction::ShowTabList);
+        st.ensure_invariants();
+        assert_eq!(st.settings.gesture_map.get("UL"), Some(&GestureAction::ShowTabList));
     }
 }

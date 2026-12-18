@@ -164,7 +164,7 @@ dependencies = [
 
 [[package]]
 name = "sleipnir_core"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "jni",
  "serde",

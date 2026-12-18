@@ -404,6 +404,9 @@ class GestureOverlayView(
                     } else if (!isBlockedFallbackClose(res, hadSeenS) && res.action != "none" && res.pattern.isNotEmpty()) {
                         triggerFlashHud(res.action)
                         onGestureAction(res.action, res.label)
+                        if (res.action == "next_tab" || res.action == "prev_tab") {
+                            onGestureAction("commit_tab_state", "")
+                        }
                     } else if (wasDedicated) {
                         invalidate()
                     }

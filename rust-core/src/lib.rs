@@ -31,17 +31,28 @@ pub struct BrowserEngine {
 impl BrowserEngine {
     pub fn init(storage_path: PathBuf) -> Self {
         let state_path = storage_path.join("state.json");
+        let raw_version = std::fs::read_to_string(&state_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.get("settings")?.get("gesture_map_version")?.as_u64())
+            .map(|n| n as u32);
         let state = BrowserState::load_from_path(&state_path);
         let adblocker = AdBlocker::new(
             state.settings.adblock_enabled,
             state.adblock_custom_domains.clone(),
             state.adblock_whitelist.clone(),
         );
-        Self {
+        let engine = Self {
             state_path,
             state,
             adblocker,
+        };
+        if raw_version.is_some_and(|v| v < crate::state::CURRENT_GESTURE_MAP_VERSION)
+            || (raw_version.is_none() && engine.state_path.exists())
+        {
+            let _ = engine.persist();
         }
+        engine
     }
 
     pub fn persist(&self) -> Result<(), String> {
@@ -618,15 +629,24 @@ impl BrowserEngine {
                     .as_bytes()
                     .windows(2)
                     .all(|w| w[0] != w[1]);
-                let valid = matches!(
+                let is_official = matches!(
                     key.as_str(),
-                    "CIRCLE" | "CIRCLE2" | "S" | "UD_BOTTOM" | "DIAG_TR" | "DIAG_BL"
-                ) || (!key.is_empty()
-                    && key.len() <= 4
-                    && no_consecutive_dup
-                    && key.chars().all(|c| matches!(c, 'U' | 'D' | 'L' | 'R')));
+                    "L" | "R" | "UL" | "UR" | "DR" | "DRDR" | "DRU" | "DL"
+                        | "CIRCLE" | "CIRCLE2" | "S" | "UD_BOTTOM" | "DIAG_TR" | "DIAG_BL"
+                );
+                let valid = is_official
+                    || (!key.is_empty()
+                        && key.len() <= 4
+                        && no_consecutive_dup
+                        && key.chars().all(|c| matches!(c, 'U' | 'D' | 'L' | 'R')));
                 if valid {
-                    self.state.settings.gesture_map.insert(key, action);
+                    if !is_official && action == GestureAction::None {
+                        self.state.settings.gesture_map.remove(&key);
+                    } else {
+                        self.state.settings.gesture_map.insert(key, action);
+                    }
+                    self.state.settings.gesture_map_version =
+                        crate::state::CURRENT_GESTURE_MAP_VERSION;
                     should_persist = true;
                 } else {
                     ok = false;
@@ -647,6 +667,8 @@ impl BrowserEngine {
                 self.state.settings.gesture_map = crate::gesture::default_gesture_map();
                 self.state.settings.gesture_toggles = default_gesture_toggles();
                 self.state.settings.gesture_sensitivity = 1.0;
+                self.state.settings.gesture_map_version =
+                    crate::state::CURRENT_GESTURE_MAP_VERSION;
                 should_persist = true;
             }
             Command::ResetGestureToggles => {
