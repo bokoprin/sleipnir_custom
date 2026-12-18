@@ -74,7 +74,9 @@ class TabWebViewPool(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, Bitmap>?): Boolean = size > 24
     }
     private val tempWebViews = HashSet<WebView>()
-    private val pendingScrollRestores = HashMap<Long, Pair<Int, Int>>()
+    private val pendingScrollRestores = HashMap<Long, Int>()
+    private val activeScrollRestoreTarget = HashMap<Long, Pair<Int, Int>>()
+    private val pendingReloadTabs = HashSet<Long>()
     private val navGenerations = HashMap<Long, Int>()
     private val incognitoTabIds = HashSet<Long>()
     private val crashedTabs = HashSet<Long>()
@@ -148,14 +150,16 @@ class TabWebViewPool(
 
         val loadedUrl = wv.url
         if (loadedUrl.isNullOrEmpty() || (loadedUrl == "about:blank" && tab.url != "about:blank")) {
+            pendingReloadTabs.remove(tab.id)
             if (UrlSecurity.isSafeWebUrl(tab.url)) {
                 applyDesktopMode(wv, tab.desktopMode, reload = false)
                 if (tab.scrollY > 0) {
-                    val gen = navGenerations[tab.id] ?: 0
-                    pendingScrollRestores[tab.id] = tab.scrollY to gen
+                    pendingScrollRestores[tab.id] = tab.scrollY
                 }
                 wv.loadUrl(tab.url)
             }
+        } else if (pendingReloadTabs.remove(tab.id)) {
+            wv.reload()
         }
     }
 
@@ -190,7 +194,12 @@ class TabWebViewPool(
 
     fun reloadTabs(tabIds: Set<Long>) {
         for (tid in tabIds) {
-            pool[tid]?.reload()
+            val wv = pool[tid]
+            if (wv != null) {
+                wv.reload()
+            } else {
+                pendingReloadTabs.add(tid)
+            }
         }
     }
 
@@ -229,6 +238,8 @@ class TabWebViewPool(
 
     fun evictTab(tabId: Long) {
         pendingScrollRestores.remove(tabId)
+        activeScrollRestoreTarget.remove(tabId)
+        pendingReloadTabs.remove(tabId)
         navGenerations.remove(tabId)
         thumbnails.remove(tabId)
         val wasIncog = incognitoTabIds.remove(tabId)
@@ -241,6 +252,8 @@ class TabWebViewPool(
 
     fun evictAll() {
         pendingScrollRestores.clear()
+        activeScrollRestoreTarget.clear()
+        pendingReloadTabs.clear()
         navGenerations.clear()
         thumbnails.clear()
         val hadIncog = incognitoTabIds.isNotEmpty()
@@ -433,7 +446,11 @@ class TabWebViewPool(
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 val u = url ?: return
                 currentHost = extractHostSafe(u)
-                navGenerations[tab.id] = (navGenerations[tab.id] ?: 0) + 1
+                val nextGen = (navGenerations[tab.id] ?: 0) + 1
+                navGenerations[tab.id] = nextGen
+                pendingScrollRestores.remove(tab.id)?.let { sy ->
+                    activeScrollRestoreTarget[tab.id] = sy to nextGen
+                }
                 callbacks.onPageStarted(tab.id, u)
             }
 
@@ -442,7 +459,7 @@ class TabWebViewPool(
                 crashedTabs.remove(tab.id)
                 val t = view?.title?.takeIf { it.isNotBlank() } ?: u
                 callbacks.onPageFinished(tab.id, u, t)
-                val restore = pendingScrollRestores.remove(tab.id)
+                val restore = activeScrollRestoreTarget.remove(tab.id)
                 val curGen = navGenerations[tab.id] ?: 0
                 if (restore != null && restore.first > 0 && view != null && restore.second == curGen) {
                     val targetY = restore.first

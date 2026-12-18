@@ -30,6 +30,12 @@ class GestureOverlayView(
             }
         }
     var gestureToggles: Map<String, Boolean> = emptyMap()
+        set(value) {
+            field = value
+            if (!isToggleOn("edge_continuous_tab") && !isToggleOn("swipe_tab")) {
+                stopContinuousSwitch()
+            }
+        }
 
     private val density = resources.displayMetrics.density
     private val scaledDensity = resources.displayMetrics.scaledDensity
@@ -58,12 +64,17 @@ class GestureOverlayView(
     private var currentLabel = ""
 
     // Edge continuous tab switching state
-    private var continuousDir = 0 // 1 = next_tab (started right edge, swiped left), -1 = prev_tab
+    private var continuousDir = 0 // 1 = next_tab (swiped left), -1 = prev_tab (swiped right)
     private var continuousFiredOnce = false
+    private var continuousSessionGen = 0
     private val continuousHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private val continuousRunnable = object : Runnable {
         override fun run() {
-            if (!gestureCaptured || continuousDir == 0) return
+            val expectedGen = continuousSessionGen
+            if (!gestureCaptured || continuousDir == 0 || !isToggleOn("edge_continuous_tab")) {
+                stopContinuousSwitch()
+                return
+            }
             val act = if (continuousDir > 0) "next_tab" else "prev_tab"
             val lbl = if (continuousDir > 0) "次のタブ" else "前のタブ"
             continuousFiredOnce = true
@@ -72,7 +83,9 @@ class GestureOverlayView(
             currentPattern = if (continuousDir > 0) "L" else "R"
             onGestureAction(act, lbl)
             invalidate()
-            continuousHandler.postDelayed(this, 380L)
+            if (gestureCaptured && continuousDir != 0 && expectedGen == continuousSessionGen && isToggleOn("edge_continuous_tab")) {
+                continuousHandler.postDelayed(this, 380L)
+            }
         }
     }
 
@@ -214,7 +227,16 @@ class GestureOverlayView(
         super.onDetachedFromWindow()
     }
 
+    fun cancelAllGestures() {
+        stopContinuousSwitch()
+        clearFlashHud()
+        resetTracking(keepDedicated = false)
+        multiTouchAborted = false
+        overflowAborted = false
+    }
+
     private fun stopContinuousSwitch() {
+        continuousSessionGen++
         continuousHandler.removeCallbacks(continuousRunnable)
         continuousDir = 0
         continuousFiredOnce = false
@@ -235,6 +257,7 @@ class GestureOverlayView(
 
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                stopContinuousSwitch()
                 multiTouchAborted = false
                 overflowAborted = false
                 seenS = false
@@ -276,7 +299,9 @@ class GestureOverlayView(
                 }
                 val idx = ev.findPointerIndex(activePointerId)
                 if (idx < 0) {
-                    return if (gestureCaptured) true else super.dispatchTouchEvent(ev)
+                    val wasCaptured = gestureCaptured
+                    resetTracking(keepDedicated = false)
+                    return if (wasCaptured) true else super.dispatchTouchEvent(ev)
                 }
                 val x = ev.getX(idx)
                 val y = ev.getY(idx)
@@ -289,6 +314,17 @@ class GestureOverlayView(
 
                 if (gestureCaptured) {
                     if (added) updateRecognition()
+                    // H-2: If waiting for continuous tab switch before first fire, cancel timer if gesture changed shape or reversed
+                    if (continuousDir != 0 && !continuousFiredOnce) {
+                        val dxNow = x - startX
+                        val dyNow = y - startY
+                        val stillHorizontal = abs(dxNow) > abs(dyNow) * 1.8f &&
+                            ((continuousDir > 0 && dxNow < -20f * density) || (continuousDir < 0 && dxNow > 20f * density))
+                        val turnedCompound = currentPattern.length >= 2 && currentPattern != "L" && currentPattern != "R"
+                        if (!stillHorizontal || turnedCompound) {
+                            stopContinuousSwitch()
+                        }
+                    }
                     invalidate()
                     return true
                 }
@@ -307,18 +343,24 @@ class GestureOverlayView(
                         (currentPattern.length >= 2 && !isVerticalOnly)) &&
                         currentAction != "none"
 
-                    val isEdgeHorizontalSwipe = startedAtEdge &&
-                        (isToggleOn("swipe_tab") || isToggleOn("edge_continuous_tab")) &&
+                    // H-4: Allow regular horizontal swipe anywhere when swipe_tab is ON, and continuous switch from edge
+                    val canRegularSwipe = isToggleOn("swipe_tab") &&
+                        abs(dx) >= 56f * density &&
+                        abs(dx) > abs(dy) * 2.4f &&
+                        !canScrollHorizontally(if (dx > 0) -1 else 1)
+                    val canEdgeContinuous = startedAtEdge &&
+                        isToggleOn("edge_continuous_tab") &&
                         abs(dx) >= swipeTriggerPx &&
                         abs(dx) > abs(dy) * 2.2f &&
                         !canScrollHorizontally(if (dx > 0) -1 else 1)
 
-                    if (isAssignedCompound || isEdgeHorizontalSwipe) {
+                    if (isAssignedCompound || canRegularSwipe || canEdgeContinuous) {
                         flashAnimator?.cancel()
                         captureGestureAndCancelChild(ev)
-                        if (isEdgeHorizontalSwipe && !isAssignedCompound && isToggleOn("edge_continuous_tab")) {
+                        if (canEdgeContinuous && !isAssignedCompound) {
                             continuousDir = if (dx < 0) 1 else -1
                             continuousFiredOnce = false
+                            continuousSessionGen++
                             continuousHandler.postDelayed(continuousRunnable, 420L)
                         }
                         invalidate()
@@ -350,12 +392,15 @@ class GestureOverlayView(
                 }
                 if (gestureCaptured) {
                     val wasContinuousFired = continuousFiredOnce
+                    val lastContinuousAct = currentAction
                     val res = recognizeWithBounds()
                     val wasDedicated = dedicatedMode
                     val hadSeenS = seenS
                     resetTracking(keepDedicated = false)
                     if (wasContinuousFired) {
-                        triggerFlashHud(res.action.takeIf { it != "none" } ?: currentAction)
+                        // L-1: Save last action before resetTracking clears currentAction
+                        triggerFlashHud(lastContinuousAct.takeIf { it != "none" } ?: res.action)
+                        onGestureAction("commit_tab_state", "")
                     } else if (!isBlockedFallbackClose(res, hadSeenS) && res.action != "none" && res.pattern.isNotEmpty()) {
                         triggerFlashHud(res.action)
                         onGestureAction(res.action, res.label)
@@ -363,7 +408,8 @@ class GestureOverlayView(
                         invalidate()
                     }
                     return true
-                } else if (trackingPointer && pointsDp.size >= 8) {
+                } else if (trackingPointer && pointsDp.size >= 4) {
+                    // H-5: Support fast strokes (>= 2 points / 4 floats) completed right on ACTION_UP
                     val res = recognizeWithBounds()
                     val isVerticalOnly = res.pattern.isNotEmpty() && res.pattern.all { it == 'U' || it == 'D' }
                     val canTrigger = (res.pattern == "S" ||
@@ -471,7 +517,7 @@ class GestureOverlayView(
                     dedicatedTextPaint,
                 )
                 canvas.drawText(
-                    "↓→ 閉じる / ↑→ 戻る / S 検索 / ○ 更新",
+                    "↓→ 閉じる / ↑← 戻る / ↑→ 進む / S 検索",
                     width / 2f,
                     height * 0.40f + 22f * density,
                     dedicatedTextPaint,

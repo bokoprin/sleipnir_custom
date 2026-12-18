@@ -174,7 +174,11 @@ object RustBridge {
     ): String?
 
     @JvmStatic
-    external fun nativeRecognizeGestureForRecord(pointsFlat: FloatArray): String?
+    external fun nativeRecognizeGestureForRecord(
+        pointsFlat: FloatArray,
+        viewWDp: Float,
+        viewHDp: Float,
+    ): String?
 
     @JvmStatic
     external fun nativeNormalizeInput(input: String): String?
@@ -212,8 +216,8 @@ object RustBridge {
         return parseGestureResult(nativeRecognizeGestureWithBounds(pointsFlat, viewWDp, viewHDp))
     }
 
-    fun recognizeGestureForRecord(pointsFlat: FloatArray): GestureRecognitionResult {
-        return parseGestureResult(nativeRecognizeGestureForRecord(pointsFlat))
+    fun recognizeGestureForRecord(pointsFlat: FloatArray, viewWDp: Float, viewHDp: Float): GestureRecognitionResult {
+        return parseGestureResult(nativeRecognizeGestureForRecord(pointsFlat, viewWDp, viewHDp))
     }
 
     private fun parseGestureResult(raw: String?): GestureRecognitionResult {

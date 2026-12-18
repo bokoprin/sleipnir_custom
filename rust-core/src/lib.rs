@@ -69,6 +69,8 @@ enum Command {
     },
     SwitchRelativeTab {
         delta: isize,
+        #[serde(default = "default_true")]
+        persist: bool,
     },
     CloseTab {
         tab_id: u64,
@@ -190,6 +192,10 @@ enum Command {
     },
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_color() -> String {
     "#00B0FF".to_string()
 }
@@ -303,10 +309,10 @@ impl BrowserEngine {
                     should_persist = true;
                 }
             }
-            Command::SwitchRelativeTab { delta } => {
+            Command::SwitchRelativeTab { delta, persist } => {
                 if let Some(tid) = self.state.switch_relative_tab(delta) {
                     data = Some(serde_json::json!({ "tab_id": tid }));
-                    should_persist = true;
+                    should_persist = persist;
                 } else {
                     ok = false;
                     error = Some("No tabs in group".to_string());
@@ -640,6 +646,7 @@ impl BrowserEngine {
             Command::ResetGestureMappings => {
                 self.state.settings.gesture_map = crate::gesture::default_gesture_map();
                 self.state.settings.gesture_toggles = default_gesture_toggles();
+                self.state.settings.gesture_sensitivity = 1.0;
                 should_persist = true;
             }
             Command::ResetGestureToggles => {
@@ -846,8 +853,10 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeRecognizeGest
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     points_flat: JFloatArray<'local>,
+    view_w_dp: jfloat,
+    view_h_dp: jfloat,
 ) -> jstring {
-    recognize_gesture_jni(&mut env, &points_flat, 360.0, 720.0, true)
+    recognize_gesture_jni(&mut env, &points_flat, view_w_dp, view_h_dp, true)
 }
 
 fn recognize_gesture_jni<'local>(

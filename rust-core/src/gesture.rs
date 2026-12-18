@@ -215,13 +215,11 @@ pub fn recognize_sleipnir_gesture(
             .get(diag_pat)
             .copied()
             .unwrap_or_else(|| if diag_pat == "DIAG_TR" { GestureAction::EnterFullscreen } else { GestureAction::ExitFullscreen });
-        if action != GestureAction::None {
-            return GestureResult {
-                pattern: diag_pat.to_string(),
-                action,
-                label: action.label_ja().to_string(),
-            };
-        }
+        return GestureResult {
+            pattern: diag_pat.to_string(),
+            action,
+            label: action.label_ja().to_string(),
+        };
     }
 
     // 2. Clockwise circles (1 loop = reload, 2 loops = reload group)
@@ -234,13 +232,11 @@ pub fn recognize_sleipnir_gesture(
             };
         }
         let action = gesture_map.get(circle_pat).copied().unwrap_or(GestureAction::None);
-        if action != GestureAction::None || allow_disabled_for_record {
-            return GestureResult {
-                pattern: circle_pat.to_string(),
-                action,
-                label: action.label_ja().to_string(),
-            };
-        }
+        return GestureResult {
+            pattern: circle_pat.to_string(),
+            action,
+            label: action.label_ja().to_string(),
+        };
     }
 
     // 3. Zigzag S-shape (Search)
@@ -264,7 +260,7 @@ pub fn recognize_sleipnir_gesture(
     let mut pattern = quantize_pattern(points_flat, sensitivity);
     if pattern == "UD" && view_h_dp > 100.0 {
         let ey = points_flat[points_flat.len() - 1];
-        if ey >= view_h_dp * 0.86 {
+        if ey >= view_h_dp * 0.94 {
             pattern = "UD_BOTTOM".to_string();
         }
     }
@@ -306,7 +302,27 @@ fn detect_corner_diagonal(points_flat: &[f32], view_w_dp: f32, view_h_dp: f32) -
     let ey = points_flat[points_flat.len() - 1];
     let dx = ex - sx;
     let dy = ey - sy;
-    let corner_dp = 64.0;
+    let direct_len = (dx * dx + dy * dy).sqrt();
+    if direct_len < 90.0 {
+        return None;
+    }
+
+    // M-2: Verify path straightness so corner-bent UR/DL strokes don't masquerade as diagonals
+    let mut total_len = 0.0_f32;
+    let mut i = 2;
+    while i + 1 < points_flat.len() {
+        let px = points_flat[i - 2];
+        let py = points_flat[i - 1];
+        let cx = points_flat[i];
+        let cy = points_flat[i + 1];
+        total_len += ((cx - px).powi(2) + (cy - py).powi(2)).sqrt();
+        i += 2;
+    }
+    if total_len <= 0.0 || (direct_len / total_len) < 0.85 {
+        return None;
+    }
+
+    let corner_dp = (view_w_dp.min(view_h_dp) * 0.22).clamp(44.0, 64.0);
     let min_travel = 65.0;
 
     // Bottom-left corner -> Top-right (Enter Fullscreen)
@@ -382,20 +398,21 @@ fn detect_clockwise_circles(points_flat: &[f32]) -> Option<&'static str> {
     }
 
     let deg = total_angle.to_degrees();
-    if deg >= 520.0 {
+    let sx = points_flat[0];
+    let sy = points_flat[1];
+    let ex = points_flat[points_flat.len() - 2];
+    let ey = points_flat[points_flat.len() - 1];
+    let close_dist_sq = (ex - sx) * (ex - sx) + (ey - sy) * (ey - sy);
+    let max_gap = (width.max(height) * 0.70).max(55.0);
+    let is_closed = close_dist_sq <= max_gap * max_gap;
+
+    // M-1: Require >= 620 deg for 2-loop circle (avoid 1.5 loops triggering) and closed endpoints
+    if deg >= 620.0 && is_closed {
         return Some("CIRCLE2");
     }
 
-    if deg >= 260.0 {
-        let sx = points_flat[0];
-        let sy = points_flat[1];
-        let ex = points_flat[points_flat.len() - 2];
-        let ey = points_flat[points_flat.len() - 1];
-        let close_dist_sq = (ex - sx) * (ex - sx) + (ey - sy) * (ey - sy);
-        let max_gap = (width.max(height) * 0.70).max(55.0);
-        if close_dist_sq <= max_gap * max_gap {
-            return Some("CIRCLE");
-        }
+    if (290.0..=480.0).contains(&deg) && is_closed {
+        return Some("CIRCLE");
     }
 
     None
@@ -481,9 +498,10 @@ fn is_s_shape(points_flat: &[f32], sensitivity: f32) -> bool {
 
 fn quantize_pattern(points_flat: &[f32], sensitivity: f32) -> String {
     let sens = sensitivity.clamp(0.4, 2.5);
-    let min_step = 26.0 / sens;
+    // H-1: Minimum stroke length per segment with absolute 18dp floor to prevent scroll-tail false triggers
+    let min_step = (32.0 / sens).max(18.0);
     let min_step_sq = min_step * min_step;
-    let axis_ratio = 1.35_f32;
+    let axis_ratio = 1.40_f32;
 
     let mut dirs: Vec<Dir> = Vec::with_capacity(6);
     let mut anchor_x = points_flat[0];
@@ -557,8 +575,8 @@ mod tests {
         let ur = [100.0, 200.0, 100.0, 120.0, 180.0, 120.0];
         assert_eq!(recognize_sleipnir_gesture(&ur, 360.0, 720.0, 1.0, &map, &toggles, false).action, GestureAction::GoForward);
 
-        // 上→下で画面外まで (UD_BOTTOM) -> OpenBookmarks
-        let ud_bot = [180.0, 400.0, 180.0, 250.0, 180.0, 680.0];
+        // 上→下で画面外まで (UD_BOTTOM) -> OpenBookmarks (ey >= 94% of view_h)
+        let ud_bot = [180.0, 400.0, 180.0, 250.0, 180.0, 695.0];
         assert_eq!(recognize_sleipnir_gesture(&ud_bot, 360.0, 720.0, 1.0, &map, &toggles, false).action, GestureAction::OpenBookmarks);
 
         // 左下角から対角線 -> EnterFullscreen, 右上角から対角線 -> ExitFullscreen
@@ -566,6 +584,10 @@ mod tests {
         assert_eq!(recognize_sleipnir_gesture(&diag_tr, 360.0, 720.0, 1.0, &map, &toggles, false).action, GestureAction::EnterFullscreen);
         let diag_bl = [340.0, 20.0, 180.0, 200.0];
         assert_eq!(recognize_sleipnir_gesture(&diag_bl, 360.0, 720.0, 1.0, &map, &toggles, false).action, GestureAction::ExitFullscreen);
+
+        // 角から直角に曲げた UR は対角線に誤認されず GoForward になること
+        let corner_ur = [20.0, 690.0, 20.0, 520.0, 180.0, 520.0];
+        assert_eq!(recognize_sleipnir_gesture(&corner_ur, 360.0, 720.0, 1.0, &map, &toggles, false).action, GestureAction::GoForward);
     }
 
     #[test]

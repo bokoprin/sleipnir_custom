@@ -430,14 +430,14 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                 webViewPool.showTab(active)
                 val wv = webViewPool.getCurrentWebView()
                 val prog = wv?.progress ?: 100
-                if (prog in 1..99) {
+                if (prog in 1..99 && !browserFullscreenMode) {
                     isPageLoading = true
                     reloadBtn.text = "✕"
                     progressBar.visibility = View.VISIBLE
                     progressBar.progress = prog
                 } else {
-                    isPageLoading = false
-                    reloadBtn.text = "↻"
+                    isPageLoading = prog in 1..99
+                    reloadBtn.text = if (isPageLoading) "✕" else "↻"
                     progressBar.visibility = View.GONE
                 }
             }
@@ -474,6 +474,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     }
 
     private fun enterUrlEditMode() {
+        if (browserFullscreenMode) setBrowserFullscreen(false)
         if (findBar.visibility == View.VISIBLE) closeFindBar()
         if (!isEditingUrl) {
             isEditingUrl = true
@@ -539,8 +540,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     .show()
             }
             "restore_closed_tab" -> dispatchAndRender("restore_closed_tab", reloadTab = true)
-            "next_tab" -> switchRelativeTab(1)
-            "prev_tab" -> switchRelativeTab(-1)
+            "next_tab" -> switchRelativeTab(1, persist = false)
+            "prev_tab" -> switchRelativeTab(-1, persist = false)
+            "commit_tab_state" -> RustBridge.dispatchLite("save_state")
             "go_back" -> {
                 val wv = webViewPool.getCurrentWebView()
                 if (wv != null && wv.canGoBack()) wv.goBack()
@@ -606,6 +608,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         } else {
             urlBar.visibility = View.VISIBLE
             tabBar.visibility = View.VISIBLE
+            if (isPageLoading) {
+                progressBar.visibility = View.VISIBLE
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 window.insetsController?.show(WindowInsets.Type.systemBars())
             }
@@ -950,12 +955,14 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         )
     }
 
-    private fun switchRelativeTab(delta: Int) {
+    private fun switchRelativeTab(delta: Int, persist: Boolean = true) {
         if (findBar.visibility == View.VISIBLE) closeFindBar()
         snapshot.activeTab()?.let { webViewPool.captureThumbnail(it.id) }
         exitUrlEditMode()
-        webViewPool.saveScrollPositions()
-        dispatchAndRender("switch_relative_tab", mapOf("delta" to delta), reloadTab = true)
+        if (persist) {
+            webViewPool.saveScrollPositions()
+        }
+        dispatchAndRender("switch_relative_tab", mapOf("delta" to delta, "persist" to persist), reloadTab = true)
     }
 
     override fun onEnterGestureMode() {
@@ -970,7 +977,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         if (progress in 1..99) {
             isPageLoading = true
             reloadBtn.text = "✕"
-            progressBar.visibility = View.VISIBLE
+            progressBar.visibility = if (browserFullscreenMode) View.GONE else View.VISIBLE
             progressBar.progress = progress
         } else {
             isPageLoading = false
@@ -1041,7 +1048,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             return
         }
         if (isEditingUrl) exitUrlEditMode()
-        gestureOverlay.exitDedicatedGestureMode()
+        gestureOverlay.cancelAllGestures()
         fullscreenContainer.removeAllViews()
         fullscreenContainer.addView(view)
         fullscreenContainer.visibility = View.VISIBLE
@@ -1061,7 +1068,14 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         fullscreenContainer.removeAllViews()
         cb?.onCustomViewHidden()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.show(WindowInsets.Type.systemBars())
+            if (!browserFullscreenMode) {
+                window.insetsController?.show(WindowInsets.Type.systemBars())
+            } else {
+                window.insetsController?.apply {
+                    hide(WindowInsets.Type.systemBars())
+                    systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+            }
         }
     }
 
@@ -1121,6 +1135,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
 
     override fun onPause() {
         super.onPause()
+        gestureOverlay.cancelAllGestures()
         webViewPool.onPauseAll()
         webViewPool.saveScrollPositions()
         RustBridge.dispatchLite("save_state")

@@ -613,8 +613,10 @@ object BrowserDialogs {
                 val isChecked = curSnap.settings.gestureToggles[item.key] ?: true
                 val sw = Switch(context).apply {
                     this.isChecked = isChecked
-                    setOnCheckedChangeListener { _, checked ->
-                        onSetToggle(item.key, checked)
+                    setOnCheckedChangeListener { buttonView, checked ->
+                        if (!onSetToggle(item.key, checked)) {
+                            buttonView.isChecked = !checked
+                        }
                     }
                 }
                 row.addView(sw)
@@ -1063,8 +1065,10 @@ object BrowserDialogs {
                         onRecognized("", "未割り当て", true)
                         return true
                     }
-                    // H-4: Use record-mode recognition so 'S' is recognized even if currently unassigned
-                    val res = RustBridge.recognizeGestureForRecord(pointsDp.toFloatArray())
+                    // H-7: Pass actual recorder pad size in dp so diagonal and UD_BOTTOM work in recorder
+                    val wDp = if (width > 0) width / d else 220f
+                    val hDp = if (height > 0) height / d else 220f
+                    val res = RustBridge.recognizeGestureForRecord(pointsDp.toFloatArray(), wDp, hDp)
                     onRecognized(res.pattern, res.label, false)
                     activePointerId = MotionEvent.INVALID_POINTER_ID
                     invalidate()

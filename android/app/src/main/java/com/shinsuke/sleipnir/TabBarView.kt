@@ -170,6 +170,7 @@ class TabBarView(
         private var downRawX = 0f
         private var downRawY = 0f
         private var minRawY = 0f
+        private var topAnchorX = 0f
         private var maxRawXAfterTop = 0f
         private val longPressRunnable = Runnable {
             if (touchMode == TouchMode.WAIT_SLOP) {
@@ -256,6 +257,7 @@ class TabBarView(
                     downRawX = ev.rawX
                     downRawY = ev.rawY
                     minRawY = downRawY
+                    topAnchorX = downRawX
                     maxRawXAfterTop = downRawX
                     touchMode = TouchMode.WAIT_SLOP
                     postDelayed(longPressRunnable, ViewConfiguration.getLongPressTimeout().toLong())
@@ -290,6 +292,7 @@ class TabBarView(
                     if (touchMode == TouchMode.VERTICAL_DRAG) {
                         if (ev.rawY < minRawY) {
                             minRawY = ev.rawY
+                            topAnchorX = ev.rawX
                             maxRawXAfterTop = ev.rawX
                         } else if (ev.rawX > maxRawXAfterTop) {
                             maxRawXAfterTop = ev.rawX
@@ -308,7 +311,8 @@ class TabBarView(
                     val dx = ev.rawX - downRawX
                     val dy = ev.rawY - downRawY
                     val upTravel = downRawY - minRawY
-                    val rightAfterUp = maxRawXAfterTop - downRawX
+                    val endMaxX = maxOf(maxRawXAfterTop, ev.rawX)
+                    val rightAfterUp = endMaxX - topAnchorX
                     wipeOverlay.visibility = View.GONE
                     val mode = touchMode
                     touchMode = TouchMode.IDLE
