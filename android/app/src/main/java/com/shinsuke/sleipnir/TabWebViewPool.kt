@@ -5,6 +5,7 @@ import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
@@ -84,6 +85,81 @@ class TabWebViewPool(
 
     private var maxSize = 4
     private var currentTabId: Long = -1L
+    private var warmWebView: WebView? = null
+    private var prewarmScheduled = false
+
+    companion object {
+        private val EMPTY_BYTES = ByteArray(0)
+        private val CHROME_VERSION_REGEX = Regex("Chrome/([0-9.]+)")
+        private val FILE_SANITIZE_REGEX = Regex("[\\\\/:*?\"<>|]")
+        private var cachedDefaultUa: String? = null
+        private var cachedDesktopUa: String? = null
+    }
+
+    fun schedulePrewarm() {
+        if (warmWebView != null || prewarmScheduled) return
+        prewarmScheduled = true
+        Looper.myQueue().addIdleHandler {
+            prewarmScheduled = false
+            if (warmWebView == null) {
+                try {
+                    val wv = WebView(context)
+                    wv.settings.javaScriptEnabled = true
+                    wv.settings.allowFileAccess = false
+                    wv.settings.allowContentAccess = false
+                    wv.settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    warmWebView = wv
+                } catch (_: Throwable) {
+                }
+            }
+            false
+        }
+    }
+
+    private fun obtainBaseWebView(): WebView {
+        val warm = warmWebView
+        if (warm != null) {
+            warmWebView = null
+            schedulePrewarm()
+            return warm
+        }
+        return WebView(context)
+    }
+
+    fun discardWarmWebView() {
+        val warm = warmWebView ?: return
+        warmWebView = null
+        destroyWebView(warm)
+    }
+
+    fun trimMemory(level: Int) {
+        discardWarmWebView()
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
+            level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
+        ) {
+            thumbnails.clear()
+            val iter = pool.entries.iterator()
+            while (iter.hasNext()) {
+                val entry = iter.next()
+                if (entry.key == currentTabId) continue
+                val wv = entry.value
+                RustBridge.dispatchLiteAsync(
+                    "update_tab_scroll",
+                    mapOf("tab_id" to entry.key, "scroll_y" to wv.scrollY),
+                )
+                pendingScrollRestores.remove(entry.key)
+                iter.remove()
+                destroyWebView(wv)
+            }
+        } else if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            val targetSize = thumbnails.size / 2
+            val iter = thumbnails.entries.iterator()
+            while (thumbnails.size > targetSize && iter.hasNext()) {
+                iter.next()
+                iter.remove()
+            }
+        }
+    }
 
     fun getThumbnail(tabId: Long): Bitmap? = if (incognitoTabIds.contains(tabId)) null else thumbnails[tabId]
 
@@ -210,11 +286,16 @@ class TabWebViewPool(
 
     private fun applyDesktopMode(wv: WebView, desktop: Boolean, reload: Boolean) {
         val settings = wv.settings
-        val defaultUa = WebSettings.getDefaultUserAgent(context)
+        val defaultUa = cachedDefaultUa ?: WebSettings.getDefaultUserAgent(context).also {
+            cachedDefaultUa = it
+        }
         if (desktop) {
-            val chromeVer = Regex("Chrome/([0-9.]+)").find(defaultUa)?.groupValues?.getOrNull(1) ?: "131.0.0.0"
-            settings.userAgentString =
+            val desktopUa = cachedDesktopUa ?: run {
+                val chromeVer = CHROME_VERSION_REGEX.find(defaultUa)?.groupValues?.getOrNull(1) ?: "131.0.0.0"
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
+                    .also { cachedDesktopUa = it }
+            }
+            settings.userAgentString = desktopUa
         } else {
             settings.userAgentString = defaultUa
         }
@@ -242,12 +323,9 @@ class TabWebViewPool(
         pendingReloadTabs.remove(tabId)
         navGenerations.remove(tabId)
         thumbnails.remove(tabId)
-        val wasIncog = incognitoTabIds.remove(tabId)
+        incognitoTabIds.remove(tabId)
         val wv = pool.remove(tabId) ?: return
         destroyWebView(wv)
-        if (wasIncog && incognitoTabIds.isEmpty()) {
-            CookieManager.getInstance().removeSessionCookies(null)
-        }
     }
 
     fun evictAll() {
@@ -256,8 +334,8 @@ class TabWebViewPool(
         pendingReloadTabs.clear()
         navGenerations.clear()
         thumbnails.clear()
-        val hadIncog = incognitoTabIds.isNotEmpty()
         incognitoTabIds.clear()
+        discardWarmWebView()
         val all = pool.values.toList()
         pool.clear()
         for (wv in all) {
@@ -267,9 +345,6 @@ class TabWebViewPool(
         tempWebViews.clear()
         for (tv in temps) {
             destroyWebView(tv)
-        }
-        if (hadIncog) {
-            CookieManager.getInstance().removeSessionCookies(null)
         }
     }
 
@@ -283,7 +358,7 @@ class TabWebViewPool(
 
     fun saveScrollPositions() {
         for ((tid, wv) in pool) {
-            RustBridge.dispatchLite(
+            RustBridge.dispatchLiteAsync(
                 "update_tab_scroll",
                 mapOf("tab_id" to tid, "scroll_y" to wv.scrollY),
             )
@@ -307,7 +382,7 @@ class TabWebViewPool(
             val entry = iter.next()
             if (entry.key == currentTabId) continue
             val wv = entry.value
-            RustBridge.dispatchLite(
+            RustBridge.dispatchLiteAsync(
                 "update_tab_scroll",
                 mapOf("tab_id" to entry.key, "scroll_y" to wv.scrollY),
             )
@@ -341,10 +416,12 @@ class TabWebViewPool(
 
     @SuppressLint("SetJavaScriptEnabled")
     private fun createWebView(tab: TabItem): WebView {
-        val wv = WebView(context)
+        val wv = obtainBaseWebView()
         val s = wv.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = !tab.isIncognito
+        @Suppress("DEPRECATION")
+        s.databaseEnabled = !tab.isIncognito
         s.allowFileAccess = false
         s.allowContentAccess = false
         s.setSupportZoom(true)
@@ -383,14 +460,7 @@ class TabWebViewPool(
                 }
             } else if (type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) {
                 val msg = mainHandler.obtainMessage()
-                msg.target = Handler(Looper.getMainLooper()) { m ->
-                    val href = m.data.getString("url")
-                    val targetUrl = if (!href.isNullOrBlank() && UrlSecurity.isHttpOrHttps(href)) href else extra
-                    if (!targetUrl.isNullOrBlank() && UrlSecurity.isHttpOrHttps(targetUrl)) {
-                        handleAnchorLongPress(targetUrl, tab.isIncognito)
-                    }
-                    true
-                }
+                msg.target = anchorHrefHandler(tab.isIncognito, extra)
                 wv.requestFocusNodeHref(msg)
                 return@setOnLongClickListener true
             } else if (type == WebView.HitTestResult.IMAGE_TYPE && !extra.isNullOrBlank() && UrlSecurity.isHttpOrHttps(extra)) {
@@ -416,11 +486,18 @@ class TabWebViewPool(
                     currentHost = extractHostSafe(reqUrl)
                     return null
                 }
-                if (RustBridge.nativeShouldBlockUrl(reqUrl, currentHost)) {
+                var pageHost = currentHost
+                if (pageHost.isEmpty()) {
+                    val referer = request.requestHeaders?.get("Referer")
+                    if (!referer.isNullOrEmpty()) {
+                        pageHost = extractHostSafe(referer)
+                    }
+                }
+                if (RustBridge.shouldBlockUrlFast(reqUrl, pageHost)) {
                     return WebResourceResponse(
                         "text/plain",
                         "utf-8",
-                        ByteArrayInputStream(ByteArray(0)),
+                        ByteArrayInputStream(EMPTY_BYTES),
                     )
                 }
                 return null
@@ -514,6 +591,14 @@ class TabWebViewPool(
                 if (!isUserGesture || tempWebViews.size >= 3) return false
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val temp = WebView(context)
+                temp.settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = false
+                    allowFileAccess = false
+                    allowContentAccess = false
+                    javaScriptCanOpenWindowsAutomatically = false
+                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                }
                 tempWebViews.add(temp)
 
                 val cleanupRunnable = Runnable {
@@ -630,7 +715,7 @@ class TabWebViewPool(
         try {
             val uri = Uri.parse(url)
             val filename = URLUtil.guessFileName(url, contentDisposition, mimetype)
-                .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                .replace(FILE_SANITIZE_REGEX, "_")
             val req = DownloadManager.Request(uri).apply {
                 setTitle(filename)
                 setDescription("ダウンロード中...")
@@ -703,6 +788,23 @@ class TabWebViewPool(
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun anchorHrefHandler(incognito: Boolean, fallbackExtra: String?): Handler {
+        pendingAnchorIncognito = incognito
+        pendingAnchorExtra = fallbackExtra
+        return sharedAnchorHandler
+    }
+
+    private var pendingAnchorIncognito: Boolean = false
+    private var pendingAnchorExtra: String? = null
+    private val sharedAnchorHandler = Handler(Looper.getMainLooper()) { m ->
+        val href = m.data.getString("url")
+        val targetUrl = if (!href.isNullOrBlank() && UrlSecurity.isHttpOrHttps(href)) href else pendingAnchorExtra
+        if (!targetUrl.isNullOrBlank() && UrlSecurity.isHttpOrHttps(targetUrl)) {
+            handleAnchorLongPress(targetUrl, pendingAnchorIncognito)
+        }
+        true
     }
 
     private fun extractHostSafe(url: String): String {

@@ -417,6 +417,7 @@ class TabBarView(
     }
 
     private inner class GestureIconButton(context: Context) : View(context) {
+        private val rect = RectF()
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.parseColor("#9DA3AC")
             style = Paint.Style.STROKE
@@ -437,7 +438,7 @@ class TabBarView(
             val size = 16f * density
             val l = (width - size) / 2f
             val t = (height - size) / 2f
-            val rect = RectF(l, t, l + size, t + size)
+            rect.set(l, t, l + size, t + size)
             canvas.drawRoundRect(rect, 2.5f * density, 2.5f * density, strokePaint)
             val m = 4.5f * density
             canvas.drawRect(l + m * 0.7f, t + m * 0.7f, l + size - m * 0.7f, t + size - m * 0.7f, fillPaint)

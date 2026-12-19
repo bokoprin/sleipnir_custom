@@ -615,12 +615,13 @@ class GestureOverlayView(
                 if (action == "close_all_tabs") {
                     // Back card hint
                     val off = 6f * density
-                    val back = RectF(cardL + off, cardT - off, cardR + off, cardB - off)
+                    tempRect.set(cardL + off, cardT - off, cardR + off, cardB - off)
                     iconStrokePaint.strokeWidth = 3.5f * density
-                    canvas.drawRoundRect(back, 3f * density, 3f * density, iconStrokePaint)
+                    canvas.drawRoundRect(tempRect, 3f * density, 3f * density, iconStrokePaint)
                 }
 
-                val cardPath = Path().apply {
+                tempCardPath.reset()
+                tempCardPath.apply {
                     moveTo(cardL, cardT)
                     lineTo(cardR - 3f * density, cardT)
                     quadTo(cardR, cardT, cardR, cardT + 3f * density)
@@ -639,7 +640,7 @@ class GestureOverlayView(
                 }
                 canvas.save()
                 canvas.rotate(4f, cx, cy)
-                canvas.drawPath(cardPath, iconFillPaint)
+                canvas.drawPath(tempCardPath, iconFillPaint)
 
                 // Dark X inside the white card
                 val xCx = cx + half * 0.14f
@@ -681,7 +682,8 @@ class GestureOverlayView(
             "next_tab", "prev_tab" -> {
                 val dir = if (action == "next_tab") 1f else -1f
                 iconStrokePaint.strokeWidth = 8.5f * density
-                for (offset in listOf(-half * 0.25f, half * 0.25f)) {
+                for (k in 0..1) {
+                    val offset = if (k == 0) -half * 0.25f else half * 0.25f
                     val tipX = cx + offset + dir * half * 0.28f
                     val baseX = cx + offset - dir * half * 0.22f
                     canvas.drawLine(baseX, cy - half * 0.48f, tipX, cy, iconStrokePaint)
@@ -761,8 +763,8 @@ class GestureOverlayView(
 
             "new_tab" -> {
                 iconStrokePaint.strokeWidth = 7f * density
-                val box = RectF(cx - half * 0.75f, cy - half * 0.62f, cx + half * 0.75f, cy + half * 0.62f)
-                canvas.drawRoundRect(box, 5f * density, 5f * density, iconStrokePaint)
+                tempRect.set(cx - half * 0.75f, cy - half * 0.62f, cx + half * 0.75f, cy + half * 0.62f)
+                canvas.drawRoundRect(tempRect, 5f * density, 5f * density, iconStrokePaint)
                 val p = half * 0.36f
                 canvas.drawLine(cx - p, cy, cx + p, cy, iconStrokePaint)
                 canvas.drawLine(cx, cy - p, cx, cy + p, iconStrokePaint)
@@ -797,8 +799,8 @@ class GestureOverlayView(
 
             "toggle_desktop_mode" -> {
                 iconStrokePaint.strokeWidth = 7f * density
-                val mon = RectF(cx - half * 0.8f, cy - half * 0.62f, cx + half * 0.8f, cy + half * 0.38f)
-                canvas.drawRoundRect(mon, 4f * density, 4f * density, iconStrokePaint)
+                tempRect.set(cx - half * 0.8f, cy - half * 0.62f, cx + half * 0.8f, cy + half * 0.38f)
+                canvas.drawRoundRect(tempRect, 4f * density, 4f * density, iconStrokePaint)
                 canvas.drawLine(cx, cy + half * 0.38f, cx, cy + half * 0.72f, iconStrokePaint)
                 canvas.drawLine(cx - half * 0.4f, cy + half * 0.72f, cx + half * 0.4f, cy + half * 0.72f, iconStrokePaint)
             }

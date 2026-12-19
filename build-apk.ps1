@@ -6,7 +6,16 @@ $AndroidDir = Join-Path $RootDir "android"
 $JniLibsDir = Join-Path $AndroidDir "app\src\main\jniLibs"
 $DistDir = Join-Path $RootDir "dist"
 
-$SdkDir = "C:\Users\bokop\AppData\Local\Android\Sdk"
+$SdkDir = if ($env:ANDROID_HOME) {
+    $env:ANDROID_HOME
+} elseif ($env:ANDROID_SDK_ROOT) {
+    $env:ANDROID_SDK_ROOT
+} else {
+    Join-Path $env:LOCALAPPDATA "Android\Sdk"
+}
+if (-not (Test-Path $SdkDir)) {
+    throw "Android SDK not found at $SdkDir. Set ANDROID_HOME or ANDROID_SDK_ROOT."
+}
 $env:ANDROID_HOME = $SdkDir
 $env:ANDROID_SDK_ROOT = $SdkDir
 
@@ -45,7 +54,7 @@ $SrcApk = Join-Path $AndroidDir "app\build\outputs\apk\release\app-release.apk"
 if (-not (Test-Path $SrcApk)) {
     throw "Expected APK not found at $SrcApk"
 }
-$OutApk = Join-Path $DistDir "SleipnirLite-v1.0.3-arm64-v8a.apk"
+$OutApk = Join-Path $DistDir "SleipnirLite-v1.0.4-arm64-v8a.apk"
 Copy-Item -Force $SrcApk $OutApk
 $SizeKB = [math]::Round((Get-Item $OutApk).Length / 1KB, 1)
 Write-Host "SUCCESS: $OutApk ($SizeKB KB)"

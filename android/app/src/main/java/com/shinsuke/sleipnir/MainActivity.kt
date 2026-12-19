@@ -19,6 +19,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import android.webkit.CookieManager
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -65,6 +67,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     private var isEditingUrl: Boolean = false
     private var isPageLoading: Boolean = false
     private var browserFullscreenMode: Boolean = false
+    private var backInvokedCallback: OnBackInvokedCallback? = null
 
     companion object {
         private const val REQ_FILE_CHOOSER = 1001
@@ -81,6 +84,20 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         buildUi()
         webViewPool = TabWebViewPool(this, webContainer, this)
         applySnapshot(reloadActiveTab = true)
+        webViewPool.schedulePrewarm()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val cb = OnBackInvokedCallback {
+                if (!handleBackNavigation()) {
+                    finish()
+                }
+            }
+            backInvokedCallback = cb
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb,
+            )
+        }
 
         handleIncomingIntent(intent)
     }
@@ -840,62 +857,86 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         val uri = data.data ?: return
 
         if (requestCode == REQ_EXPORT_BACKUP) {
-            try {
-                val out = RustBridge.dispatch("export_backup")
-                val json = out.data?.optString("backup_json", "") ?: ""
-                if (json.isEmpty()) {
-                    Toast.makeText(this, "バックアップ生成に失敗しました", Toast.LENGTH_SHORT).show()
-                    return
+            RustBridge.ioExecutor.execute {
+                try {
+                    val out = RustBridge.dispatch("export_backup")
+                    val json = out.data?.optString("backup_json", "") ?: ""
+                    if (json.isEmpty()) {
+                        runOnUiThread {
+                            Toast.makeText(this, "バックアップ生成に失敗しました", Toast.LENGTH_SHORT).show()
+                        }
+                        return@execute
+                    }
+                    val stream = contentResolver.openOutputStream(uri)
+                    if (stream == null) {
+                        runOnUiThread {
+                            Toast.makeText(this, "出力先を開けませんでした", Toast.LENGTH_SHORT).show()
+                        }
+                        return@execute
+                    }
+                    stream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                    runOnUiThread {
+                        Toast.makeText(this, "バックアップを書き出しました", Toast.LENGTH_SHORT).show()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this, "書き出しエラー: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
                 }
-                val stream = contentResolver.openOutputStream(uri)
-                if (stream == null) {
-                    Toast.makeText(this, "出力先を開けませんでした", Toast.LENGTH_SHORT).show()
-                    return
-                }
-                stream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-                Toast.makeText(this, "バックアップを書き出しました", Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                Toast.makeText(this, "書き出しエラー: ${e.message}", Toast.LENGTH_LONG).show()
             }
         } else if (requestCode == REQ_IMPORT_BACKUP) {
-            try {
-                val maxBytes = 10 * 1024 * 1024
-                val json = contentResolver.openInputStream(uri)?.use { input ->
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(8192)
-                    var total = 0
-                    while (true) {
-                        val n = input.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > maxBytes) {
+            val replaceMode = pendingImportReplace
+            RustBridge.ioExecutor.execute {
+                try {
+                    val maxBytes = 10 * 1024 * 1024
+                    var tooLarge = false
+                    val json = contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                tooLarge = true
+                                return@use null
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toString(Charsets.UTF_8.name())
+                    }
+                    if (tooLarge) {
+                        runOnUiThread {
                             Toast.makeText(this, "ファイルが大きすぎます (上限10MB)", Toast.LENGTH_LONG).show()
-                            return
                         }
-                        out.write(buf, 0, n)
+                        return@execute
                     }
-                    out.toString(Charsets.UTF_8.name())
-                }
-                if (!json.isNullOrBlank()) {
-                    val out = RustBridge.dispatch(
-                        "import_backup",
-                        mapOf("json" to json, "replace" to pendingImportReplace),
-                    )
-                    if (out.ok) {
-                        if (pendingImportReplace) {
-                            webViewPool.evictAll()
+                    if (!json.isNullOrBlank()) {
+                        val out = RustBridge.dispatch(
+                            "import_backup",
+                            mapOf("json" to json, "replace" to replaceMode),
+                        )
+                        runOnUiThread {
+                            if (out.ok) {
+                                if (replaceMode) {
+                                    webViewPool.evictAll()
+                                }
+                                snapshot = out.snapshot
+                                applySnapshot(reloadActiveTab = true)
+                                val b = out.data?.optInt("bookmarks_imported", 0) ?: 0
+                                val t = out.data?.optInt("tabs_imported", 0) ?: 0
+                                Toast.makeText(this, "復元完了: ブックマーク $b 件 / タブ $t 件", Toast.LENGTH_LONG).show()
+                            } else if (!out.error.isNullOrBlank()) {
+                                Toast.makeText(this, out.error, Toast.LENGTH_LONG).show()
+                            }
                         }
-                        snapshot = out.snapshot
-                        applySnapshot(reloadActiveTab = true)
-                        val b = out.data?.optInt("bookmarks_imported", 0) ?: 0
-                        val t = out.data?.optInt("tabs_imported", 0) ?: 0
-                        Toast.makeText(this, "復元完了: ブックマーク $b 件 / タブ $t 件", Toast.LENGTH_LONG).show()
-                    } else if (!out.error.isNullOrBlank()) {
-                        Toast.makeText(this, out.error, Toast.LENGTH_LONG).show()
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        Toast.makeText(this, "読み込みエラー: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
-            } catch (e: Exception) {
-                Toast.makeText(this, "読み込みエラー: ${e.message}", Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -915,10 +956,11 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         snapshot = out.snapshot
         if (closed) {
             webViewPool.evictTab(tabId)
+            applySnapshot(reloadActiveTab = true)
         } else {
             Toast.makeText(this, "保護タブは閉じられません", Toast.LENGTH_SHORT).show()
+            applySnapshot(reloadActiveTab = false)
         }
-        applySnapshot(reloadActiveTab = true)
     }
 
     override fun onTabLongPress(tab: TabItem) {
@@ -1002,7 +1044,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     }
 
     override fun onPageStarted(tabId: Long, url: String) {
-        RustBridge.dispatchLite(
+        RustBridge.dispatchLiteAsync(
             "update_tab_meta",
             mapOf("tab_id" to tabId, "url" to url, "record_history" to false),
         )
@@ -1019,17 +1061,26 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     }
 
     override fun onPageFinished(tabId: Long, url: String, title: String) {
-        val out = RustBridge.dispatch(
+        RustBridge.dispatchLiteAsync(
             "update_tab_meta",
             mapOf("tab_id" to tabId, "url" to url, "title" to title, "record_history" to true),
         )
-        snapshot = out.snapshot
-        webViewPool.captureThumbnail(tabId)
+        val prevCount = snapshot.historyCount
+        snapshot = snapshot.copy(
+            tabs = snapshot.tabs.map {
+                if (it.id == tabId) it.copy(url = url, title = title) else it
+            },
+            historyCount = prevCount + 1,
+            adblockBlockedCount = RustBridge.nativeGetAdblockCount(),
+        )
+        if (snapshot.activeTab()?.id == tabId) {
+            webViewPool.captureThumbnail(tabId)
+        }
         applySnapshot(reloadActiveTab = false)
     }
 
     override fun onTitleReceived(tabId: Long, title: String) {
-        RustBridge.dispatchLite(
+        RustBridge.dispatchLiteAsync(
             "update_tab_meta",
             mapOf("tab_id" to tabId, "title" to title, "record_history" to false),
         )
@@ -1113,34 +1164,55 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
 
     override fun getCurrentTab(tabId: Long): TabItem? = snapshot.tabs.firstOrNull { it.id == tabId }
 
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
+    private fun handleBackNavigation(): Boolean {
         if (fullscreenContainer.visibility == View.VISIBLE) {
             onHideCustomView()
-            return
+            return true
         }
         if (browserFullscreenMode) {
             setBrowserFullscreen(false)
-            return
+            return true
         }
         if (gestureOverlay.isDedicatedMode()) {
             gestureOverlay.exitDedicatedGestureMode()
-            return
+            return true
         }
         if (isEditingUrl) {
             exitUrlEditMode()
-            return
+            return true
         }
         if (findBar.visibility == View.VISIBLE) {
             closeFindBar()
-            return
+            return true
         }
         val wv = webViewPool.getCurrentWebView()
         if (wv != null && wv.canGoBack()) {
             wv.goBack()
-            return
+            return true
         }
-        super.onBackPressed()
+        return false
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (!handleBackNavigation()) {
+            super.onBackPressed()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::webViewPool.isInitialized) {
+            webViewPool.trimMemory(level)
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (::webViewPool.isInitialized) {
+            webViewPool.trimMemory(TRIM_MEMORY_RUNNING_LOW)
+        }
     }
 
     override fun onResume() {
@@ -1153,10 +1225,19 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         gestureOverlay.cancelAllGestures()
         webViewPool.onPauseAll()
         webViewPool.saveScrollPositions()
-        RustBridge.dispatchLite("save_state")
+        RustBridge.flushStateAsync(150L)
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            backInvokedCallback?.let {
+                try {
+                    onBackInvokedDispatcher.unregisterOnBackInvokedCallback(it)
+                } catch (_: Exception) {
+                }
+            }
+            backInvokedCallback = null
+        }
         fileUploadCallback?.onReceiveValue(null)
         fileUploadCallback = null
         customViewCallback?.onCustomViewHidden()

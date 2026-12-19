@@ -2,6 +2,7 @@ package com.shinsuke.sleipnir
 
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 
 data class TabItem(
     val id: Long,
@@ -151,6 +152,35 @@ object RustBridge {
     @Volatile
     private var lastSnapshot: BrowserSnapshot? = null
 
+    @Volatile
+    private var adblockBloom: LongArray? = null
+
+    @Volatile
+    private var adblockEnabled: Boolean = true
+
+    val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "sleipnir-io").apply { isDaemon = true }
+    }
+
+    private const val BLOOM_BITS_MASK = (2048L * 64L) - 1L
+    private const val FNV_OFFSET = -0x340d631b7bdddcdbL // 0xcbf29ce484222325u64
+    private const val FNV_PRIME = 0x100000001b3L
+    private const val MIX_MUL = 0x517cc1b727220a95L
+    private const val MIX_MUL2 = -0x00ae502812aa7333L // 0xff51afd7ed558ccdu64
+
+    private val FAST_PATH_PATTERNS = arrayOf(
+        "/pagead/",
+        "/ads/js/",
+        "/adserver/",
+        "/adservice.google.",
+        "/adsense/",
+        "/doubleclick/",
+        "/popunder",
+        "/prebid.js",
+        "/pixel.gif",
+        "/tracking.js",
+    )
+
     @JvmStatic
     external fun nativeInit(storagePath: String): String?
 
@@ -161,7 +191,16 @@ object RustBridge {
     external fun nativeDispatchLite(commandJson: String): String?
 
     @JvmStatic
+    external fun nativeFlushState(timeoutMs: Long): Boolean
+
+    @JvmStatic
     external fun nativeShouldBlockUrl(url: String, pageHost: String): Boolean
+
+    @JvmStatic
+    external fun nativeIsAdblockEnabled(): Boolean
+
+    @JvmStatic
+    external fun nativeGetAdblockBloom(): LongArray?
 
     @JvmStatic
     external fun nativeRecognizeGesture(pointsFlat: FloatArray): String?
@@ -186,11 +225,160 @@ object RustBridge {
     @JvmStatic
     external fun nativeGetAdblockCount(): Long
 
-    fun init(storagePath: String): DispatchOutcome = parseResponse(nativeInit(storagePath))
+    fun init(storagePath: String): DispatchOutcome {
+        val out = parseResponse(nativeInit(storagePath))
+        refreshAdblockFilter()
+        return out
+    }
+
+    fun refreshAdblockFilter() {
+        adblockEnabled = try {
+            nativeIsAdblockEnabled()
+        } catch (_: Throwable) {
+            true
+        }
+        adblockBloom = try {
+            nativeGetAdblockBloom()
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /**
+     * Zero-allocation 2-stage adblock pre-filter on Kotlin side.
+     * Returns false immediately (skipping JNI entirely) when Bloom filter and path patterns do not hit.
+     */
+    fun shouldBlockUrlFast(url: String, pageHost: String): Boolean {
+        if (!adblockEnabled) return false
+        val bloom = adblockBloom
+        if (bloom == null || bloom.size != 2048) {
+            return nativeShouldBlockUrl(url, pageHost)
+        }
+        if (bloomMightMatchUrl(url, bloom) || matchesFastPathPattern(url)) {
+            return nativeShouldBlockUrl(url, pageHost)
+        }
+        return false
+    }
+
+    private fun bloomMightMatchUrl(url: String, bloom: LongArray): Boolean {
+        val schemeIdx = url.indexOf("://")
+        if (schemeIdx < 0) return false
+        var start = schemeIdx + 3
+        val len = url.length
+        var end = len
+        for (i in start until len) {
+            val c = url[i]
+            if (c == '/' || c == '?' || c == '#') {
+                end = i
+                break
+            }
+        }
+        if (start >= end) return false
+        // Skip userinfo@
+        for (i in end - 1 downTo start) {
+            if (url[i] == '@') {
+                start = i + 1
+                break
+            }
+        }
+        if (start >= end) return false
+        // Strip IPv6 brackets or :port
+        if (url[start] == '[') {
+            start++
+            val close = url.indexOf(']', start)
+            if (close in start until end) end = close
+        } else {
+            for (i in start until end) {
+                if (url[i] == ':') {
+                    end = i
+                    break
+                }
+            }
+        }
+        if (start >= end) return false
+
+        // Walk host and each parent suffix from left to right without allocating substrings
+        var labelStart = start
+        while (labelStart < end) {
+            var h1 = FNV_OFFSET
+            for (i in labelStart until end) {
+                var b = url[i].code
+                if (b in 65..90) b += 32 // ASCII lowercase
+                h1 = (h1 xor b.toLong()) * FNV_PRIME
+            }
+            val x = (h1 xor (h1 ushr 33)) * MIX_MUL
+            val y = (x xor (x ushr 29)) * MIX_MUL2
+            val h2 = (y xor (y ushr 32)) or 1L
+
+            var hit = true
+            for (k in 0 until 3) {
+                val bit = (h1 + k.toLong() * h2) and BLOOM_BITS_MASK
+                val wordIdx = (bit ushr 6).toInt()
+                if ((bloom[wordIdx] and (1L shl (bit.toInt() and 63))) == 0L) {
+                    hit = false
+                    break
+                }
+            }
+            if (hit) return true
+
+            var nextDot = -1
+            for (i in labelStart until end) {
+                if (url[i] == '.') {
+                    nextDot = i
+                    break
+                }
+            }
+            if (nextDot < 0) break
+            labelStart = nextDot + 1
+        }
+        return false
+    }
+
+    private fun matchesFastPathPattern(url: String): Boolean {
+        val schemeIdx = url.indexOf("://")
+        val afterScheme = if (schemeIdx >= 0) schemeIdx + 3 else 0
+        val pathStart = url.indexOf('/', afterScheme)
+        if (pathStart < 0) return false
+        var pathEnd = url.length
+        for (i in pathStart until pathEnd) {
+            val c = url[i]
+            if (c == '?' || c == '#') {
+                pathEnd = i
+                break
+            }
+        }
+        val pathLen = pathEnd - pathStart
+        if (pathLen < 8) return false
+        for (pat in FAST_PATH_PATTERNS) {
+            val pLen = pat.length
+            if (pathLen < pLen) continue
+            val limit = pathEnd - pLen
+            val firstLo = pat[0]
+            val firstHi = firstLo.uppercaseChar()
+            var i = pathStart
+            while (i <= limit) {
+                val ch = url[i]
+                if (ch == firstLo || ch == firstHi) {
+                    if (url.regionMatches(i, pat, 0, pLen, ignoreCase = true)) {
+                        return true
+                    }
+                }
+                i++
+            }
+        }
+        return false
+    }
 
     fun dispatch(cmd: String, params: Map<String, Any?> = emptyMap()): DispatchOutcome {
         val obj = buildCmdJson(cmd, params)
-        return parseResponse(nativeDispatch(obj.toString()))
+        val out = parseResponse(nativeDispatch(obj.toString()))
+        if (cmd == "update_settings" || cmd == "toggle_whitelist_host" ||
+            cmd == "add_adblock_domain" || cmd == "remove_adblock_domain" ||
+            cmd == "import_backup"
+        ) {
+            refreshAdblockFilter()
+        }
+        return out
     }
 
     fun dispatchLite(cmd: String, params: Map<String, Any?> = emptyMap()): Boolean {
@@ -200,6 +388,25 @@ object RustBridge {
             JSONObject(raw).optBoolean("ok", false)
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun dispatchLiteAsync(cmd: String, params: Map<String, Any?> = emptyMap()) {
+        val jsonStr = buildCmdJson(cmd, params).toString()
+        ioExecutor.execute {
+            try {
+                nativeDispatchLite(jsonStr)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun flushStateAsync(timeoutMs: Long = 200L) {
+        ioExecutor.execute {
+            try {
+                nativeFlushState(timeoutMs)
+            } catch (_: Throwable) {
+            }
         }
     }
 
