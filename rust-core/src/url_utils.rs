@@ -50,41 +50,40 @@ pub fn normalize_input(input: &str, search_url_template: &str) -> String {
     }
 }
 
-/// Extracts lowercase host (without port) from an HTTP(S) or generic URL.
-pub fn extract_host(url: &str) -> Option<String> {
+/// Extracts host slice (without port or path) from an HTTP(S) or generic URL without heap allocation.
+pub fn extract_host_slice(url: &str) -> Option<&str> {
     let trimmed = url.trim();
-    let after_scheme = if let Some(idx) = trimmed.find("://") {
-        &trimmed[idx + 3..]
-    } else {
-        return None;
-    };
-
-    let authority = after_scheme
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("");
+    let idx = trimmed.find("://")?;
+    let after_scheme = &trimmed[idx + 3..];
+    let authority_end = after_scheme
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
     if authority.is_empty() {
         return None;
     }
 
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = if host_port.starts_with('[') {
+    let host = if let Some(stripped) = host_port.strip_prefix('[') {
         // IPv6 literal
-        host_port
-            .split(']')
-            .next()
-            .map(|h| h.trim_start_matches('['))
-            .unwrap_or("")
+        let end = stripped.find(']').unwrap_or(stripped.len());
+        &stripped[..end]
     } else {
-        host_port.split(':').next().unwrap_or("")
+        let end = host_port.find(':').unwrap_or(host_port.len());
+        &host_port[..end]
     };
 
-    let host_lower = host.trim().to_ascii_lowercase();
-    if host_lower.is_empty() {
+    let host = host.trim();
+    if host.is_empty() {
         None
     } else {
-        Some(host_lower)
+        Some(host)
     }
+}
+
+/// Extracts lowercase host (without port) from an HTTP(S) or generic URL.
+pub fn extract_host(url: &str) -> Option<String> {
+    extract_host_slice(url).map(|h| h.to_ascii_lowercase())
 }
 
 /// Returns true if the URL targets an external app scheme.
@@ -109,9 +108,17 @@ fn looks_like_host_or_url(input: &str) -> bool {
         return true;
     }
 
-    // Simple IPv4 check
-    let parts: Vec<&str> = host_part.split('.').collect();
-    if parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.parse::<u8>().is_ok()) {
+    // Simple IPv4 check (zero allocation)
+    let mut octet_count = 0usize;
+    let mut all_valid_octets = true;
+    for part in host_part.split('.') {
+        octet_count += 1;
+        if octet_count > 4 || part.is_empty() || part.parse::<u8>().is_err() {
+            all_valid_octets = false;
+            break;
+        }
+    }
+    if octet_count == 4 && all_valid_octets {
         return true;
     }
 

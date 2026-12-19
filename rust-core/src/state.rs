@@ -10,6 +10,89 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_CLOSED_TABS: usize = 50;
+pub const WAL_MAGIC: u32 = 0x5741_4C31; // "WAL1"
+pub const WAL_COMPACT_ENTRIES: usize = 100;
+pub const WAL_COMPACT_BYTES: u64 = 64 * 1024;
+
+/// Compact IEEE 802.3 CRC32 (zero dependencies).
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
+        }
+    }
+    !crc
+}
+
+/// Appends a single length-prefixed, CRC32-protected command record to the WAL file.
+pub fn append_wal_record(wal_path: &Path, payload: &str) -> Result<u64, String> {
+    use std::io::Write;
+    if let Some(parent) = wal_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all failed: {e}"))?;
+    }
+    let bytes = payload.as_bytes();
+    let len = bytes.len() as u32;
+    let sum = crc32(bytes);
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(wal_path)
+        .map_err(|e| format!("open wal failed: {e}"))?;
+    f.write_all(&WAL_MAGIC.to_le_bytes())
+        .and_then(|_| f.write_all(&len.to_le_bytes()))
+        .and_then(|_| f.write_all(&sum.to_le_bytes()))
+        .and_then(|_| f.write_all(bytes))
+        .map_err(|e| format!("write wal failed: {e}"))?;
+    f.metadata()
+        .map(|m| m.len())
+        .map_err(|e| format!("wal metadata failed: {e}"))
+}
+
+/// Reads all valid WAL records sequentially; stops safely at the first corrupted trailing record.
+pub fn read_wal_records(wal_path: &Path) -> Vec<String> {
+    let Ok(buf) = fs::read(wal_path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 12 <= buf.len() {
+        let magic = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+        if magic != WAL_MAGIC {
+            break;
+        }
+        let len = u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]) as usize;
+        let expected_crc =
+            u32::from_le_bytes([buf[pos + 8], buf[pos + 9], buf[pos + 10], buf[pos + 11]]);
+        let start = pos + 12;
+        let Some(end) = start.checked_add(len) else {
+            break;
+        };
+        if end > buf.len() {
+            break;
+        }
+        let payload = &buf[start..end];
+        if crc32(payload) != expected_crc {
+            break;
+        }
+        if let Ok(s) = std::str::from_utf8(payload) {
+            out.push(s.to_string());
+        } else {
+            break;
+        }
+        pos = end;
+    }
+    out
+}
+
+/// Truncates / removes the WAL file after snapshot compaction.
+pub fn truncate_wal(wal_path: &Path) {
+    if wal_path.exists() {
+        let _ = fs::remove_file(wal_path);
+    }
+}
 
 pub fn now_unix_secs() -> u64 {
     SystemTime::now()

@@ -5,55 +5,238 @@ pub mod state;
 pub mod sync;
 pub mod url_utils;
 
-use crate::adblock::AdBlocker;
+use crate::adblock::{AdBlocker, BLOOM_WORDS};
 use crate::bookmarks::{BookmarkFolder, BookmarkItem, SearchEngine};
 use crate::gesture::{
     default_gesture_toggles, recognize_sleipnir_gesture, GestureAction, GESTURE_TOGGLE_KEYS,
 };
-use crate::state::{now_unix_secs, BrowserState};
+use crate::state::{
+    append_wal_record, now_unix_secs, read_wal_records, truncate_wal, BrowserState,
+    WAL_COMPACT_BYTES, WAL_COMPACT_ENTRIES,
+};
 use crate::sync::{export_backup_json, import_backup_json};
 use crate::url_utils::normalize_input;
 use jni::objects::{JClass, JFloatArray, JString};
-use jni::sys::{jboolean, jfloat, jlong, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jfloat, jlong, jlongArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{mpsc, Arc, OnceLock, RwLock};
+use std::thread;
+use std::time::Duration;
 
 static ENGINE: OnceLock<RwLock<BrowserEngine>> = OnceLock::new();
+static ADBLOCKER: OnceLock<RwLock<Arc<AdBlocker>>> = OnceLock::new();
+static ADBLOCK_COUNTER: OnceLock<Arc<AtomicU64>> = OnceLock::new();
+static PERSIST_TX: OnceLock<mpsc::Sender<PersistMsg>> = OnceLock::new();
+
+enum PersistMsg {
+    AppendWal {
+        cmd_json: String,
+    },
+    SaveSnapshot {
+        state: BrowserState,
+        update_backup: bool,
+    },
+    RequestFlush {
+        reply: mpsc::Sender<()>,
+    },
+}
+
+fn adblock_counter() -> Arc<AtomicU64> {
+    Arc::clone(ADBLOCK_COUNTER.get_or_init(|| Arc::new(AtomicU64::new(0))))
+}
+
+fn get_adblocker_snapshot() -> Option<Arc<AdBlocker>> {
+    ADBLOCKER
+        .get()
+        .and_then(|l| l.read().ok().map(|g| Arc::clone(&g)))
+}
+
+fn replace_adblocker(enabled: bool, custom_domains: Vec<String>, whitelist: Vec<String>) {
+    let next = Arc::new(AdBlocker::with_counter(
+        enabled,
+        custom_domains,
+        whitelist,
+        adblock_counter(),
+    ));
+    if let Some(lock) = ADBLOCKER.get() {
+        if let Ok(mut guard) = lock.write() {
+            *guard = next;
+        }
+    } else {
+        let _ = ADBLOCKER.set(RwLock::new(next));
+    }
+}
+
+fn start_persist_worker(state_path: PathBuf) -> mpsc::Sender<PersistMsg> {
+    let wal_path = state_path.with_extension("wal");
+    let (tx, rx) = mpsc::channel::<PersistMsg>();
+    let _ = thread::Builder::new()
+        .name("sleipnir-persist".to_string())
+        .spawn(move || {
+            let mut wal_entries: usize = 0;
+            let mut pending_snapshot: Option<(BrowserState, bool)> = None;
+            let debounce = Duration::from_millis(200);
+
+            loop {
+                let msg = if pending_snapshot.is_some() {
+                    match rx.recv_timeout(debounce) {
+                        Ok(m) => m,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some((snap, upd_bak)) = pending_snapshot.take() {
+                                if snap.save_to_path_with_backup(&state_path, upd_bak).is_ok() {
+                                    truncate_wal(&wal_path);
+                                    wal_entries = 0;
+                                }
+                            }
+                            continue;
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    }
+                };
+
+                match msg {
+                    PersistMsg::AppendWal { cmd_json } => {
+                        if let Ok(bytes) = append_wal_record(&wal_path, &cmd_json) {
+                            wal_entries += 1;
+                            if wal_entries >= WAL_COMPACT_ENTRIES || bytes >= WAL_COMPACT_BYTES {
+                                if let Some(lock) = ENGINE.get() {
+                                    if let Ok(g) = lock.read() {
+                                        pending_snapshot = Some((g.state.clone(), true));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    PersistMsg::SaveSnapshot {
+                        state,
+                        update_backup,
+                    } => {
+                        pending_snapshot = Some((state, update_backup));
+                    }
+                    PersistMsg::RequestFlush { reply } => {
+                        if let Some((snap, upd_bak)) = pending_snapshot.take() {
+                            if snap.save_to_path_with_backup(&state_path, upd_bak).is_ok() {
+                                truncate_wal(&wal_path);
+                                wal_entries = 0;
+                            }
+                        } else if wal_entries > 0 {
+                            if let Some(lock) = ENGINE.get() {
+                                if let Ok(snap) = lock.read().map(|g| g.state.clone()) {
+                                    if snap.save_to_path_with_backup(&state_path, true).is_ok() {
+                                        truncate_wal(&wal_path);
+                                        wal_entries = 0;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = reply.send(());
+                    }
+                }
+            }
+        });
+    tx
+}
 
 pub struct BrowserEngine {
     pub state_path: PathBuf,
+    pub wal_path: PathBuf,
     pub state: BrowserState,
-    pub adblocker: AdBlocker,
+    // Keep a local mirror only for unit tests that run outside global ADBLOCKER
+    pub local_adblocker: Option<Arc<AdBlocker>>,
 }
 
 impl BrowserEngine {
     pub fn init(storage_path: PathBuf) -> Self {
         let state_path = storage_path.join("state.json");
+        let wal_path = storage_path.join("state.wal");
         let (state, needs_persist, loaded_from_primary) =
             BrowserState::load_from_path_detailed(&state_path);
-        let adblocker = AdBlocker::new(
-            state.settings.adblock_enabled,
-            state.adblock_custom_domains.clone(),
-            state.adblock_whitelist.clone(),
-        );
-        let engine = Self {
+        let mut engine = Self {
             state_path,
+            wal_path,
             state,
-            adblocker,
+            local_adblocker: None,
         };
-        if needs_persist {
+        let wal_records = read_wal_records(&engine.wal_path);
+        let replayed = !wal_records.is_empty();
+        for rec in wal_records {
+            let _ = engine.apply_command_str(&rec, true, false);
+        }
+        if needs_persist || replayed {
             // Never overwrite `.bak` with a corrupted primary `state.json`
-            let _ = engine
+            if engine
                 .state
-                .save_to_path_with_backup(&engine.state_path, loaded_from_primary);
+                .save_to_path_with_backup(&engine.state_path, loaded_from_primary || replayed)
+                .is_ok()
+            {
+                truncate_wal(&engine.wal_path);
+            }
         }
         engine
     }
 
     pub fn persist(&self) -> Result<(), String> {
-        self.state.save_to_path(&self.state_path)
+        let res = self.state.save_to_path(&self.state_path);
+        if res.is_ok() {
+            truncate_wal(&self.wal_path);
+        }
+        res
+    }
+
+    fn current_adblocker(&self) -> Option<Arc<AdBlocker>> {
+        if let Some(a) = &self.local_adblocker {
+            return Some(Arc::clone(a));
+        }
+        get_adblocker_snapshot()
+    }
+
+    fn adblock_blocked_count(&self) -> u64 {
+        self.current_adblocker()
+            .map(|a| a.blocked_count())
+            .unwrap_or(0)
+    }
+
+    fn sync_adblocker(&mut self) {
+        let next = Arc::new(AdBlocker::with_counter(
+            self.state.settings.adblock_enabled,
+            self.state.adblock_custom_domains.clone(),
+            self.state.adblock_whitelist.clone(),
+            adblock_counter(),
+        ));
+        if self.local_adblocker.is_some() {
+            self.local_adblocker = Some(next);
+        } else {
+            replace_adblocker(
+                self.state.settings.adblock_enabled,
+                self.state.adblock_custom_domains.clone(),
+                self.state.adblock_whitelist.clone(),
+            );
+        }
+    }
+
+    fn enqueue_persist(&self, cmd_json: &str, force_snapshot: bool) {
+        if let Some(tx) = PERSIST_TX.get() {
+            if force_snapshot {
+                let _ = tx.send(PersistMsg::SaveSnapshot {
+                    state: self.state.clone(),
+                    update_backup: true,
+                });
+            } else {
+                let _ = tx.send(PersistMsg::AppendWal {
+                    cmd_json: cmd_json.to_string(),
+                });
+            }
+        } else {
+            let _ = self.persist();
+        }
     }
 }
 
@@ -208,6 +391,18 @@ fn default_color() -> String {
     "#00B0FF".to_string()
 }
 
+fn is_readonly_cmd(cmd_json: &str) -> bool {
+    // Fast check before falling back to write lock
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(cmd_json) {
+        matches!(
+            v.get("cmd").and_then(|c| c.as_str()),
+            Some("get_state" | "get_history" | "export_backup")
+        )
+    } else {
+        false
+    }
+}
+
 #[derive(Serialize)]
 struct StateSummary<'a> {
     active_group_id: u64,
@@ -260,7 +455,53 @@ struct LiteResponse {
 }
 
 impl BrowserEngine {
+    fn dispatch_readonly_json(&self, cmd_json: &str, lite: bool) -> Result<String, String> {
+        let cmd: Command = serde_json::from_str(cmd_json)
+            .map_err(|e| format!("Invalid command JSON: {e}"))?;
+        let mut ok = true;
+        let mut error: Option<String> = None;
+        let mut data: Option<serde_json::Value> = None;
+
+        match cmd {
+            Command::GetState => {}
+            Command::GetHistory => {
+                data = Some(serde_json::json!({ "history": self.state.history }));
+            }
+            Command::ExportBackup => match export_backup_json(&self.state) {
+                Ok(json_str) => {
+                    data = Some(serde_json::json!({ "backup_json": json_str }));
+                }
+                Err(e) => {
+                    ok = false;
+                    error = Some(e);
+                }
+            },
+            _ => return Err("not a readonly command".to_string()),
+        }
+
+        if lite {
+            return serde_json::to_string(&LiteResponse { ok, error }).map_err(|e| e.to_string());
+        }
+        let resp = DispatchResponse {
+            ok,
+            error,
+            data,
+            state: StateSummary::from(&self.state),
+            adblock_blocked_count: self.adblock_blocked_count(),
+        };
+        serde_json::to_string(&resp).map_err(|e| e.to_string())
+    }
+
     fn dispatch_command_json(&mut self, cmd_json: &str, lite: bool) -> Result<String, String> {
+        self.apply_command_str(cmd_json, lite, true)
+    }
+
+    fn apply_command_str(
+        &mut self,
+        cmd_json: &str,
+        lite: bool,
+        persist_changes: bool,
+    ) -> Result<String, String> {
         let parsed: Result<Command, _> = serde_json::from_str(cmd_json);
         let cmd = match parsed {
             Ok(c) => c,
@@ -277,7 +518,7 @@ impl BrowserEngine {
                     error: Some(format!("Invalid command JSON: {e}")),
                     data: None,
                     state: StateSummary::from(&self.state),
-                    adblock_blocked_count: self.adblocker.blocked_count(),
+                    adblock_blocked_count: self.adblock_blocked_count(),
                 };
                 return serde_json::to_string(&resp).map_err(|se| se.to_string());
             }
@@ -287,6 +528,8 @@ impl BrowserEngine {
         let mut error: Option<String> = None;
         let mut data: Option<serde_json::Value> = None;
         let mut should_persist = false;
+        let mut force_snapshot = false;
+        let mut adblock_dirty = false;
 
         match cmd {
             Command::GetState => {}
@@ -295,6 +538,7 @@ impl BrowserEngine {
             }
             Command::SaveState => {
                 should_persist = true;
+                force_snapshot = true;
             }
             Command::OpenTab {
                 url,
@@ -307,7 +551,9 @@ impl BrowserEngine {
                     .state
                     .open_tab(url, title, background, incognito, group_id);
                 data = Some(serde_json::json!({ "tab_id": tid }));
-                should_persist = true;
+                if !incognito {
+                    should_persist = true;
+                }
             }
             Command::SelectTab { tab_id } => {
                 ok = self.state.select_tab(tab_id);
@@ -385,7 +631,9 @@ impl BrowserEngine {
                         Some(src.group_id),
                     );
                     data = Some(serde_json::json!({ "tab_id": tid }));
-                    should_persist = true;
+                    if !src.is_incognito {
+                        should_persist = true;
+                    }
                 } else {
                     ok = false;
                     error = Some("Tab not found".to_string());
@@ -399,6 +647,9 @@ impl BrowserEngine {
             } => {
                 self.state
                     .update_tab_meta(tab_id, url, title, record_history);
+                if record_history {
+                    should_persist = true;
+                }
             }
             Command::UpdateTabScroll { tab_id, scroll_y } => {
                 if let Some(t) = self.state.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -585,7 +836,7 @@ impl BrowserEngine {
             } => {
                 if let Some(v) = adblock_enabled {
                     self.state.settings.adblock_enabled = v;
-                    self.adblocker.set_enabled(v);
+                    adblock_dirty = true;
                 }
                 if let Some(v) = hold_and_go_enabled {
                     self.state.settings.hold_and_go_enabled = v;
@@ -622,21 +873,28 @@ impl BrowserEngine {
             }
             Command::SetGestureMapping { pattern, action } => {
                 let key = pattern.trim().to_ascii_uppercase();
-                let no_consecutive_dup = key
-                    .as_bytes()
-                    .windows(2)
-                    .all(|w| w[0] != w[1]);
+                let no_consecutive_dup = key.as_bytes().windows(2).all(|w| w[0] != w[1]);
                 let is_official = matches!(
                     key.as_str(),
-                    "L" | "R" | "UL" | "UR" | "DR" | "DRDR" | "DRU" | "DL"
-                        | "CIRCLE" | "CIRCLE2" | "S" | "UD_BOTTOM" | "DIAG_TR" | "DIAG_BL"
+                    "L" | "R"
+                        | "UL"
+                        | "UR"
+                        | "DR"
+                        | "DRDR"
+                        | "DRU"
+                        | "DL"
+                        | "CIRCLE"
+                        | "CIRCLE2"
+                        | "S"
+                        | "UD_BOTTOM"
+                        | "DIAG_TR"
+                        | "DIAG_BL"
                 );
                 let valid = is_official
                     || (!key.is_empty()
                         && key.len() <= 4
                         && no_consecutive_dup
                         && key.chars().all(|c| matches!(c, 'U' | 'D' | 'L' | 'R')));
-                // Allow deleting legacy/invalid custom patterns even if they fail `valid` check
                 if !is_official && action == GestureAction::None {
                     self.state.settings.gesture_map.remove(&key);
                     self.state.settings.gesture_map_version =
@@ -669,26 +927,47 @@ impl BrowserEngine {
                 self.state.settings.gesture_map_version =
                     crate::state::CURRENT_GESTURE_MAP_VERSION;
                 should_persist = true;
+                force_snapshot = true;
             }
             Command::ResetGestureToggles => {
                 self.state.settings.gesture_toggles = default_gesture_toggles();
                 should_persist = true;
             }
             Command::ToggleWhitelistHost { host } => {
-                let whitelisted = self.adblocker.toggle_whitelist(&host);
-                self.state.adblock_whitelist = self.adblocker.whitelist_list();
+                let h = host.trim().to_ascii_lowercase();
+                let whitelisted = if h.is_empty() {
+                    false
+                } else if let Some(pos) =
+                    self.state.adblock_whitelist.iter().position(|x| x == &h)
+                {
+                    self.state.adblock_whitelist.remove(pos);
+                    false
+                } else {
+                    self.state.adblock_whitelist.push(h);
+                    self.state.adblock_whitelist.sort();
+                    true
+                };
+                adblock_dirty = true;
                 data = Some(serde_json::json!({ "whitelisted": whitelisted }));
                 should_persist = true;
             }
             Command::AddAdblockDomain { domain } => {
-                self.adblocker.add_custom_domain(&domain);
-                self.state.adblock_custom_domains = self.adblocker.custom_domains_list();
-                should_persist = true;
+                let d = domain.trim().to_ascii_lowercase();
+                if !d.is_empty() && !self.state.adblock_custom_domains.contains(&d) {
+                    self.state.adblock_custom_domains.push(d);
+                    self.state.adblock_custom_domains.sort();
+                    adblock_dirty = true;
+                    should_persist = true;
+                }
             }
             Command::RemoveAdblockDomain { domain } => {
-                self.adblocker.remove_custom_domain(&domain);
-                self.state.adblock_custom_domains = self.adblocker.custom_domains_list();
-                should_persist = true;
+                let d = domain.trim().to_ascii_lowercase();
+                let before = self.state.adblock_custom_domains.len();
+                self.state.adblock_custom_domains.retain(|x| x != &d);
+                if self.state.adblock_custom_domains.len() != before {
+                    adblock_dirty = true;
+                    should_persist = true;
+                }
             }
             Command::ExportBackup => match export_backup_json(&self.state) {
                 Ok(json_str) => {
@@ -702,13 +981,10 @@ impl BrowserEngine {
             Command::ImportBackup { json, replace } => {
                 match import_backup_json(&mut self.state, &json, replace) {
                     Ok(summary) => {
-                        self.adblocker.set_enabled(self.state.settings.adblock_enabled);
-                        self.adblocker.replace_lists(
-                            self.state.adblock_custom_domains.clone(),
-                            self.state.adblock_whitelist.clone(),
-                        );
+                        adblock_dirty = true;
                         data = serde_json::to_value(summary).ok();
                         should_persist = true;
+                        force_snapshot = true;
                     }
                     Err(e) => {
                         ok = false;
@@ -718,11 +994,11 @@ impl BrowserEngine {
             }
         }
 
-        if should_persist {
-            if let Err(e) = self.persist() {
-                ok = false;
-                error = Some(error.unwrap_or(e));
-            }
+        if adblock_dirty && persist_changes {
+            self.sync_adblocker();
+        }
+        if should_persist && persist_changes {
+            self.enqueue_persist(cmd_json, force_snapshot);
         }
 
         if lite {
@@ -734,7 +1010,7 @@ impl BrowserEngine {
             error,
             data,
             state: StateSummary::from(&self.state),
-            adblock_blocked_count: self.adblocker.blocked_count(),
+            adblock_blocked_count: self.adblock_blocked_count(),
         };
         serde_json::to_string(&resp).map_err(|e| e.to_string())
     }
@@ -770,6 +1046,19 @@ fn get_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
     }
 }
 
+fn ensure_engine_and_workers(path: &Path) -> &'static RwLock<BrowserEngine> {
+    ENGINE.get_or_init(|| {
+        let engine = BrowserEngine::init(path.to_path_buf());
+        replace_adblocker(
+            engine.state.settings.adblock_enabled,
+            engine.state.adblock_custom_domains.clone(),
+            engine.state.adblock_whitelist.clone(),
+        );
+        let _ = PERSIST_TX.set(start_persist_worker(engine.state_path.clone()));
+        RwLock::new(engine)
+    })
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeInit<'local>(
     mut env: JNIEnv<'local>,
@@ -779,14 +1068,14 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeInit<'local>(
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let path_str = get_string(&mut env, &storage_path).unwrap_or_default();
         let path = PathBuf::from(path_str);
-        let lock = ENGINE.get_or_init(|| RwLock::new(BrowserEngine::init(path)));
+        let lock = ensure_engine_and_workers(&path);
         let guard = lock.read().map_err(|_| "lock poisoned".to_string())?;
         let resp = DispatchResponse {
             ok: true,
             error: None,
             data: None,
             state: StateSummary::from(&guard.state),
-            adblock_blocked_count: guard.adblocker.blocked_count(),
+            adblock_blocked_count: guard.adblock_blocked_count(),
         };
         serde_json::to_string(&resp).map_err(|e| e.to_string())
     }));
@@ -798,24 +1087,35 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeInit<'local>(
     }
 }
 
+fn dispatch_jni(env: &mut JNIEnv, command_json: &JString, lite: bool) -> jstring {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let cmd_str = get_string(env, command_json).unwrap_or_default();
+        let lock = ENGINE
+            .get()
+            .ok_or_else(|| "Engine not initialized".to_string())?;
+        if is_readonly_cmd(&cmd_str) {
+            let guard = lock.read().map_err(|_| "lock poisoned".to_string())?;
+            guard.dispatch_readonly_json(&cmd_str, lite)
+        } else {
+            let mut guard = lock.write().map_err(|_| "lock poisoned".to_string())?;
+            guard.dispatch_command_json(&cmd_str, lite)
+        }
+    }));
+
+    match result {
+        Ok(Ok(json)) => to_jstring(env, &json),
+        Ok(Err(e)) => to_jstring(env, &error_json(&e)),
+        Err(_) => to_jstring(env, &error_json("panic in nativeDispatch")),
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeDispatch<'local>(
     mut env: JNIEnv<'local>,
     _class: JClass<'local>,
     command_json: JString<'local>,
 ) -> jstring {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let cmd_str = get_string(&mut env, &command_json).unwrap_or_default();
-        let lock = ENGINE.get().ok_or_else(|| "Engine not initialized".to_string())?;
-        let mut guard = lock.write().map_err(|_| "lock poisoned".to_string())?;
-        guard.dispatch_command_json(&cmd_str, false)
-    }));
-
-    match result {
-        Ok(Ok(json)) => to_jstring(&mut env, &json),
-        Ok(Err(e)) => to_jstring(&mut env, &error_json(&e)),
-        Err(_) => to_jstring(&mut env, &error_json("panic in nativeDispatch")),
-    }
+    dispatch_jni(&mut env, &command_json, false)
 }
 
 #[no_mangle]
@@ -824,20 +1124,31 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeDispatchLite<
     _class: JClass<'local>,
     command_json: JString<'local>,
 ) -> jstring {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let cmd_str = get_string(&mut env, &command_json).unwrap_or_default();
-        let lock = ENGINE.get().ok_or_else(|| "Engine not initialized".to_string())?;
-        let mut guard = lock.write().map_err(|_| "lock poisoned".to_string())?;
-        guard.dispatch_command_json(&cmd_str, true)
-    }));
+    dispatch_jni(&mut env, &command_json, true)
+}
 
-    match result {
-        Ok(Ok(json)) => to_jstring(&mut env, &json),
-        Ok(Err(e)) => to_jstring(&mut env, &error_json(&e)),
-        Err(_) => to_jstring(&mut env, &error_json("panic in nativeDispatchLite")),
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeFlushState<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    timeout_ms: jlong,
+) -> jboolean {
+    let Some(tx) = PERSIST_TX.get() else {
+        return JNI_FALSE;
+    };
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if tx.send(PersistMsg::RequestFlush { reply: reply_tx }).is_err() {
+        return JNI_FALSE;
+    }
+    let ms = timeout_ms.clamp(0, 1000) as u64;
+    if reply_rx.recv_timeout(Duration::from_millis(ms)).is_ok() {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
     }
 }
 
+/// Completely decoupled from `ENGINE` lock: reads only the immutable `Arc<AdBlocker>`.
 #[no_mangle]
 pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeShouldBlockUrl<'local>(
     mut env: JNIEnv<'local>,
@@ -846,20 +1157,55 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeShouldBlockUr
     page_host: JString<'local>,
 ) -> jboolean {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(lock) = ENGINE.get() else {
+        let Some(blocker) = get_adblocker_snapshot() else {
             return false;
         };
         let req_url = get_string(&mut env, &url).unwrap_or_default();
         let host = get_string(&mut env, &page_host).unwrap_or_default();
-        let Ok(guard) = lock.read() else {
-            return false;
-        };
-        guard.adblocker.should_block(&req_url, &host)
+        blocker.should_block(&req_url, &host)
     }));
 
     match result {
         Ok(true) => JNI_TRUE,
         _ => JNI_FALSE,
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeIsAdblockEnabled<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jboolean {
+    let enabled = get_adblocker_snapshot()
+        .map(|b| b.is_enabled())
+        .unwrap_or(false);
+    if enabled {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+/// Exports the 16KB Bloom filter words (2048 longs) for zero-JNI fast-path rejection in Kotlin.
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeGetAdblockBloom<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jlongArray {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let blocker = get_adblocker_snapshot()?;
+        let words = blocker.export_bloom_words();
+        let mut buf = [0i64; BLOOM_WORDS];
+        for (dst, &src) in buf.iter_mut().zip(words.iter()) {
+            *dst = src as i64;
+        }
+        let arr = env.new_long_array(BLOOM_WORDS as i32).ok()?;
+        env.set_long_array_region(&arr, 0, &buf).ok()?;
+        Some(arr.into_raw())
+    }));
+    match result {
+        Ok(Some(ptr)) => ptr,
+        _ => std::ptr::null_mut(),
     }
 }
 
@@ -907,12 +1253,16 @@ fn recognize_gesture_jni<'local>(
         }
         let len = env.get_array_length(points_flat).unwrap_or(0).max(0) as usize;
         if len < 4 || len > 1024 || len % 2 != 0 {
-            return Ok("{\"pattern\":\"\",\"action\":\"none\",\"label\":\"未割り当て\"}".to_string());
+            return Ok(
+                "{\"pattern\":\"\",\"action\":\"none\",\"label\":\"未割り当て\"}".to_string(),
+            );
         }
         let mut buf = vec![0.0_f32; len];
         env.get_float_array_region(points_flat, 0, &mut buf)
             .map_err(|e| format!("get_float_array_region failed: {e}"))?;
-        let lock = ENGINE.get().ok_or_else(|| "Engine not initialized".to_string())?;
+        let lock = ENGINE
+            .get()
+            .ok_or_else(|| "Engine not initialized".to_string())?;
         let guard = lock.read().map_err(|_| "lock poisoned".to_string())?;
         let res = recognize_sleipnir_gesture(
             &buf,
@@ -964,11 +1314,7 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeGetAdblockCou
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jlong {
-    let count = ENGINE
-        .get()
-        .and_then(|lock| lock.read().ok().map(|g| g.adblocker.blocked_count()))
-        .unwrap_or(0);
-    count as jlong
+    adblock_counter().load(std::sync::atomic::Ordering::Relaxed) as jlong
 }
 
 #[cfg(test)]
@@ -984,6 +1330,7 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let mut engine = BrowserEngine::init(dir.clone());
+        engine.local_adblocker = Some(Arc::new(AdBlocker::new(true, vec![], vec![])));
 
         let r1_json = engine
             .dispatch_command_json(
@@ -1014,6 +1361,40 @@ mod tests {
         let r3: serde_json::Value = serde_json::from_str(&r3_json).unwrap();
         assert_eq!(r3["ok"], true);
         assert_eq!(r3["data"]["closed"], false);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wal_append_replay_and_corruption_tolerance() {
+        let dir = std::env::temp_dir().join(format!(
+            "sleipnir_wal_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = BrowserEngine::init(dir.clone());
+        engine.persist().unwrap();
+
+        let wal_path = dir.join("state.wal");
+        append_wal_record(
+            &wal_path,
+            r#"{"cmd":"open_tab","url":"https://wal.example/1","title":"WAL1","background":false}"#,
+        )
+        .unwrap();
+        // Append corrupt trailing bytes
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&wal_path)
+                .unwrap();
+            f.write_all(b"GARBAGE").unwrap();
+        }
+
+        let reloaded = BrowserEngine::init(dir.clone());
+        assert!(reloaded.state.tabs.iter().any(|t| t.url == "https://wal.example/1"));
+        assert!(!wal_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
