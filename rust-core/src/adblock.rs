@@ -93,7 +93,7 @@ pub fn is_same_site(req_host: &str, page_host: &str) -> bool {
 
 #[inline]
 fn ascii_lower_to_buf<'a>(input: &str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
-    let trimmed = input.trim();
+    let trimmed = input.trim().trim_end_matches('.');
     let bytes = trimmed.as_bytes();
     if bytes.len() > buf.len() {
         return None;

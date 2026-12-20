@@ -86,6 +86,26 @@ pub fn extract_host(url: &str) -> Option<String> {
     extract_host_slice(url).map(|h| h.to_ascii_lowercase())
 }
 
+/// Returns true if the URL is a safe web URL (`http://`, `https://`, or `about:blank`) without control characters.
+pub fn is_safe_web_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "about:blank" || lower.starts_with("http://") || lower.starts_with("https://")
+}
+
+/// Returns true if the URL is `http://` or `https://` without control characters.
+pub fn is_http_or_https(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 /// Returns true if the URL targets an external app scheme.
 pub fn is_external_scheme(url: &str) -> bool {
     let lower = url.trim().to_ascii_lowercase();

@@ -8,4 +8,5 @@ android/app/src/main/jniLibs/
 dist/
 codex_review*.md
 helium_review*.md
+neon_review*.md
 *.apk

@@ -1,5 +1,6 @@
 use crate::bookmarks::{BookmarkFolder, BookmarkItem, SearchEngine};
 use crate::state::{now_unix_secs, AppSettings, BrowserState, Tab, TabGroup};
+use crate::url_utils::{is_http_or_https, is_safe_web_url};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -66,19 +67,36 @@ pub fn import_backup_json(
     }
 
     if replace {
-        state.bookmarks = payload.bookmarks;
+        state.bookmarks = payload
+            .bookmarks
+            .into_iter()
+            .filter(|b| is_http_or_https(&b.url))
+            .collect();
         state.bookmark_folders = payload.bookmark_folders;
         let mut seen_se = HashSet::new();
         state.search_engines = payload
             .search_engines
             .into_iter()
-            .filter(|se| seen_se.insert(se.id.clone()))
+            .filter(|se| is_http_or_https(&se.template_url) && seen_se.insert(se.id.clone()))
             .collect();
-        state.groups = payload.groups;
-        state.tabs = payload.tabs.into_iter().filter(|t| !t.is_incognito).collect();
+        let mut seen_gids = HashSet::new();
+        state.groups = payload
+            .groups
+            .into_iter()
+            .filter(|g| seen_gids.insert(g.id))
+            .collect();
+        let mut seen_tids = HashSet::new();
+        state.tabs = payload
+            .tabs
+            .into_iter()
+            .filter(|t| !t.is_incognito && is_safe_web_url(&t.url) && seen_tids.insert(t.id))
+            .collect();
         state.closed_tabs.clear();
         state.history.clear();
         state.settings = payload.settings;
+        if !is_safe_web_url(&state.settings.homepage_url) {
+            state.settings.homepage_url = "https://www.google.com/".to_string();
+        }
         state.adblock_custom_domains = payload.adblock_custom_domains;
         state.adblock_whitelist = payload.adblock_whitelist;
 
@@ -123,6 +141,9 @@ pub fn import_backup_json(
 
     let mut bookmarks_imported = 0;
     for b in payload.bookmarks {
+        if !is_http_or_https(&b.url) {
+            continue;
+        }
         if existing_urls.insert(b.url.clone()) {
             let new_bid = state.alloc_id();
             let mapped_fid = folder_id_map.get(&b.folder_id).copied().unwrap_or(1);
@@ -139,6 +160,9 @@ pub fn import_backup_json(
 
     let mut search_engines_imported = 0;
     for se in payload.search_engines {
+        if !is_http_or_https(&se.template_url) {
+            continue;
+        }
         if !state.search_engines.iter().any(|e| e.id == se.id) {
             state.search_engines.push(se);
             search_engines_imported += 1;
@@ -170,7 +194,7 @@ pub fn import_backup_json(
         .collect();
     let mut tabs_imported = 0;
     for t in payload.tabs {
-        if t.is_incognito {
+        if t.is_incognito || !is_safe_web_url(&t.url) {
             continue;
         }
         let gid = group_id_map

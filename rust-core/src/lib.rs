@@ -15,7 +15,7 @@ use crate::state::{
     WAL_COMPACT_BYTES, WAL_COMPACT_ENTRIES,
 };
 use crate::sync::{export_backup_json, import_backup_json};
-use crate::url_utils::normalize_input;
+use crate::url_utils::{is_http_or_https, is_safe_web_url, normalize_input};
 use jni::objects::{JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jfloat, jlong, jlongArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
@@ -35,10 +35,8 @@ enum PersistMsg {
     AppendWal {
         cmd_json: String,
     },
-    SaveSnapshot {
-        state: BrowserState,
-        update_backup: bool,
-    },
+    RequestSnapshot,
+    MarkDirty,
     RequestFlush {
         reply: mpsc::Sender<()>,
     },
@@ -70,6 +68,26 @@ fn replace_adblocker(enabled: bool, custom_domains: Vec<String>, whitelist: Vec<
     }
 }
 
+fn flush_latest_snapshot(
+    state_path: &Path,
+    wal_path: &Path,
+    wal_entries: &mut usize,
+    snapshot_dirty: &mut bool,
+) {
+    let Some(lock) = ENGINE.get() else {
+        return;
+    };
+    let latest = match lock.read() {
+        Ok(g) => g.state.clone(),
+        Err(_) => return,
+    };
+    if latest.save_to_path_with_backup(state_path, true).is_ok() {
+        truncate_wal(wal_path);
+        *wal_entries = 0;
+        *snapshot_dirty = false;
+    }
+}
+
 fn start_persist_worker(state_path: PathBuf) -> mpsc::Sender<PersistMsg> {
     let wal_path = state_path.with_extension("wal");
     let (tx, rx) = mpsc::channel::<PersistMsg>();
@@ -77,20 +95,20 @@ fn start_persist_worker(state_path: PathBuf) -> mpsc::Sender<PersistMsg> {
         .name("sleipnir-persist".to_string())
         .spawn(move || {
             let mut wal_entries: usize = 0;
-            let mut pending_snapshot: Option<(BrowserState, bool)> = None;
+            let mut snapshot_dirty = false;
             let debounce = Duration::from_millis(200);
 
             loop {
-                let msg = if pending_snapshot.is_some() {
+                let msg = if snapshot_dirty {
                     match rx.recv_timeout(debounce) {
                         Ok(m) => m,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
-                            if let Some((snap, upd_bak)) = pending_snapshot.take() {
-                                if snap.save_to_path_with_backup(&state_path, upd_bak).is_ok() {
-                                    truncate_wal(&wal_path);
-                                    wal_entries = 0;
-                                }
-                            }
+                            flush_latest_snapshot(
+                                &state_path,
+                                &wal_path,
+                                &mut wal_entries,
+                                &mut snapshot_dirty,
+                            );
                             continue;
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -107,35 +125,21 @@ fn start_persist_worker(state_path: PathBuf) -> mpsc::Sender<PersistMsg> {
                         if let Ok(bytes) = append_wal_record(&wal_path, &cmd_json) {
                             wal_entries += 1;
                             if wal_entries >= WAL_COMPACT_ENTRIES || bytes >= WAL_COMPACT_BYTES {
-                                if let Some(lock) = ENGINE.get() {
-                                    if let Ok(g) = lock.read() {
-                                        pending_snapshot = Some((g.state.clone(), true));
-                                    }
-                                }
+                                snapshot_dirty = true;
                             }
                         }
                     }
-                    PersistMsg::SaveSnapshot {
-                        state,
-                        update_backup,
-                    } => {
-                        pending_snapshot = Some((state, update_backup));
+                    PersistMsg::RequestSnapshot | PersistMsg::MarkDirty => {
+                        snapshot_dirty = true;
                     }
                     PersistMsg::RequestFlush { reply } => {
-                        if let Some((snap, upd_bak)) = pending_snapshot.take() {
-                            if snap.save_to_path_with_backup(&state_path, upd_bak).is_ok() {
-                                truncate_wal(&wal_path);
-                                wal_entries = 0;
-                            }
-                        } else if wal_entries > 0 {
-                            if let Some(lock) = ENGINE.get() {
-                                if let Ok(snap) = lock.read().map(|g| g.state.clone()) {
-                                    if snap.save_to_path_with_backup(&state_path, true).is_ok() {
-                                        truncate_wal(&wal_path);
-                                        wal_entries = 0;
-                                    }
-                                }
-                            }
+                        if snapshot_dirty || wal_entries > 0 {
+                            flush_latest_snapshot(
+                                &state_path,
+                                &wal_path,
+                                &mut wal_entries,
+                                &mut snapshot_dirty,
+                            );
                         }
                         let _ = reply.send(());
                     }
@@ -225,10 +229,7 @@ impl BrowserEngine {
     fn enqueue_persist(&self, cmd_json: &str, force_snapshot: bool) {
         if let Some(tx) = PERSIST_TX.get() {
             if force_snapshot {
-                let _ = tx.send(PersistMsg::SaveSnapshot {
-                    state: self.state.clone(),
-                    update_backup: true,
-                });
+                let _ = tx.send(PersistMsg::RequestSnapshot);
             } else {
                 let _ = tx.send(PersistMsg::AppendWal {
                     cmd_json: cmd_json.to_string(),
@@ -236,6 +237,12 @@ impl BrowserEngine {
             }
         } else {
             let _ = self.persist();
+        }
+    }
+
+    fn mark_persist_dirty(&self) {
+        if let Some(tx) = PERSIST_TX.get() {
+            let _ = tx.send(PersistMsg::MarkDirty);
         }
     }
 }
@@ -653,7 +660,13 @@ impl BrowserEngine {
             }
             Command::UpdateTabScroll { tab_id, scroll_y } => {
                 if let Some(t) = self.state.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    t.scroll_y = scroll_y.max(0);
+                    let clamped = scroll_y.max(0);
+                    if t.scroll_y != clamped {
+                        t.scroll_y = clamped;
+                        if persist_changes && !t.is_incognito {
+                            self.mark_persist_dirty();
+                        }
+                    }
                 }
             }
             Command::CreateGroup { name, color_hex } => {
@@ -795,7 +808,11 @@ impl BrowserEngine {
                 let clean_id = id.trim().to_string();
                 let clean_name = name.trim().to_string();
                 let clean_tmpl = template_url.trim().to_string();
-                if clean_id.is_empty() || clean_name.is_empty() || clean_tmpl.is_empty() {
+                if clean_id.is_empty()
+                    || clean_name.is_empty()
+                    || clean_tmpl.is_empty()
+                    || !is_http_or_https(&clean_tmpl)
+                {
                     ok = false;
                     error = Some("Invalid search engine".to_string());
                 } else {
@@ -865,8 +882,12 @@ impl BrowserEngine {
                     }
                 }
                 if let Some(v) = homepage_url {
-                    if !v.trim().is_empty() {
-                        self.state.settings.homepage_url = v.trim().to_string();
+                    let trimmed = v.trim();
+                    if is_safe_web_url(trimmed) {
+                        self.state.settings.homepage_url = trimmed.to_string();
+                    } else {
+                        ok = false;
+                        error = Some("Invalid homepage URL".to_string());
                     }
                 }
                 should_persist = true;
@@ -1397,5 +1418,28 @@ mod tests {
         assert!(!wal_path.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_incognito_ephemeral_id_preserves_persistent_next_id() {
+        let mut st = BrowserState::default();
+        let before_next = st.next_id;
+        let incog_id = st.open_tab("https://secret.example".to_string(), None, false, true, None);
+        assert!(incog_id >= crate::state::EPHEMERAL_ID_BASE);
+        assert_eq!(st.next_id, before_next);
+        let normal_id = st.open_tab("https://normal.example".to_string(), None, false, false, None);
+        assert_eq!(normal_id, before_next);
+    }
+
+    #[test]
+    fn test_adblock_trailing_dot_and_group_delete_closed_tabs() {
+        let blocker = AdBlocker::new(true, vec![], vec![]);
+        assert!(blocker.should_block("https://doubleclick.net./ad.js", "news.example.com"));
+
+        let mut st = BrowserState::default();
+        let g2 = st.create_group("Sub".to_string(), "#FF0000".to_string());
+        st.open_tab("https://keepme.example/page".to_string(), Some("Keep".to_string()), false, false, Some(g2));
+        assert!(st.delete_group(g2));
+        assert!(st.closed_tabs.iter().any(|c| c.url == "https://keepme.example/page"));
     }
 }

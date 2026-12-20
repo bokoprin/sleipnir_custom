@@ -10,6 +10,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MAX_CLOSED_TABS: usize = 50;
+pub const EPHEMERAL_ID_BASE: u64 = 1u64 << 52; // Safely fits in JSON/i64 without colliding with persistent IDs
 pub const WAL_MAGIC: u32 = 0x5741_4C31; // "WAL1"
 pub const WAL_COMPACT_ENTRIES: usize = 100;
 pub const WAL_COMPACT_BYTES: u64 = 64 * 1024;
@@ -187,6 +188,8 @@ pub struct BrowserState {
     pub settings: AppSettings,
     pub adblock_custom_domains: Vec<String>,
     pub adblock_whitelist: Vec<String>,
+    #[serde(skip)]
+    pub ephemeral_next_id: u64,
 }
 
 impl Default for BrowserState {
@@ -219,6 +222,7 @@ impl Default for BrowserState {
             settings: AppSettings::default(),
             adblock_custom_domains: Vec::new(),
             adblock_whitelist: Vec::new(),
+            ephemeral_next_id: EPHEMERAL_ID_BASE,
         };
         s.ensure_invariants();
         s
@@ -294,6 +298,16 @@ impl BrowserState {
     pub fn alloc_id(&mut self) -> u64 {
         let id = self.next_id.max(1);
         self.next_id = id.checked_add(1).unwrap_or(100);
+        id
+    }
+
+    /// Allocates an in-memory ID for incognito tabs so persistent `next_id` stays deterministic for WAL replay.
+    pub fn alloc_ephemeral_id(&mut self) -> u64 {
+        if self.ephemeral_next_id < EPHEMERAL_ID_BASE {
+            self.ephemeral_next_id = EPHEMERAL_ID_BASE;
+        }
+        let id = self.ephemeral_next_id;
+        self.ephemeral_next_id = id.checked_add(1).unwrap_or(EPHEMERAL_ID_BASE);
         id
     }
 
@@ -413,7 +427,11 @@ impl BrowserState {
         let gid = group_id
             .filter(|id| self.groups.iter().any(|g| g.id == *id))
             .unwrap_or(self.active_group_id);
-        let tid = self.alloc_id();
+        let tid = if incognito {
+            self.alloc_ephemeral_id()
+        } else {
+            self.alloc_id()
+        };
         let now = now_unix_secs();
         let tab_title = title
             .filter(|t| !t.trim().is_empty())
@@ -687,6 +705,25 @@ impl BrowserState {
         };
         self.groups.remove(pos);
         let fallback_gid = self.groups[0].id;
+        let now = now_unix_secs();
+        // Save dropped non-incognito unprotected tabs to closed_tabs so users can restore them
+        let mut dropped = Vec::new();
+        for t in &self.tabs {
+            if t.group_id == group_id && !t.is_protected && !t.is_incognito && t.url != "about:blank" {
+                dropped.push(ClosedTab {
+                    title: t.title.clone(),
+                    url: t.url.clone(),
+                    group_id: fallback_gid,
+                    closed_at: now,
+                });
+            }
+        }
+        for ct in dropped.into_iter().rev() {
+            self.closed_tabs.insert(0, ct);
+        }
+        if self.closed_tabs.len() > MAX_CLOSED_TABS {
+            self.closed_tabs.truncate(MAX_CLOSED_TABS);
+        }
         // Preserve protected tabs by moving them to fallback group; drop unprotected tabs
         self.tabs.retain(|t| t.group_id != group_id || t.is_protected);
         for t in &mut self.tabs {
