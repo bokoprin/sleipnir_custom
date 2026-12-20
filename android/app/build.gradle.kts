@@ -15,7 +15,12 @@ android {
         versionName = "1.0.5"
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            val abiProp = project.findProperty("abiFilters") as String?
+            abiFilters += if (!abiProp.isNullOrBlank()) {
+                abiProp.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            } else {
+                listOf("arm64-v8a")
+            }
         }
     }
 
