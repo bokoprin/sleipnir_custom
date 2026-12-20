@@ -21,6 +21,8 @@ class GestureOverlayView(
     private val onGestureAction: (action: String, label: String) -> Unit,
 ) : FrameLayout(context) {
 
+    var onAnyTouchDown: (() -> Unit)? = null
+
     var gestureEnabled: Boolean = true
         set(value) {
             field = value
@@ -265,6 +267,9 @@ class GestureOverlayView(
     private fun isToggleOn(key: String): Boolean = gestureToggles[key] ?: true
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            onAnyTouchDown?.invoke()
+        }
         if (!gestureEnabled && !dedicatedMode) {
             return super.dispatchTouchEvent(ev)
         }

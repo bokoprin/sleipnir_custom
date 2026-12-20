@@ -25,6 +25,7 @@ interface TabBarCallbacks {
     fun onTabLongPress(tab: TabItem)
     fun onNewTab()
     fun onShowGroupDialog()
+    fun onOpenQuickMenu()
     fun onToggleFullscreen()
     fun onEnterGestureMode()
     fun getTabThumbnail(tabId: Long): Bitmap?
@@ -39,8 +40,8 @@ class TabBarView(
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
     private val flickThresholdPx = 26f * density
 
-    private val gridBtn: GridIconButton
-    private val gestureBtn: GestureIconButton
+    private val gridBtn: SleipnirGridIconView
+    private val fullscreenBtn: SleipnirFullscreenIconView
     private val scrollView: HorizontalScrollView
     private val tabsRow: LinearLayout
     private val addBtn: TextView
@@ -57,9 +58,10 @@ class TabBarView(
         setPadding((2 * density).toInt(), (3 * density).toInt(), (2 * density).toInt(), (3 * density).toInt())
 
         val btnW = (40 * density).toInt()
-        gridBtn = GridIconButton(context).apply {
-            contentDescription = "全画面表示"
-            setOnClickListener { callbacks.onToggleFullscreen() }
+        // Official Sleipnir bottom-left #1: 3x3 grid -> Quick Menu sheet (long-press -> Tab groups)
+        gridBtn = SleipnirGridIconView(context).apply {
+            contentDescription = "クイックメニュー"
+            setOnClickListener { callbacks.onOpenQuickMenu() }
             setOnLongClickListener {
                 callbacks.onShowGroupDialog()
                 true
@@ -67,11 +69,17 @@ class TabBarView(
         }
         addView(gridBtn, LayoutParams(btnW, LayoutParams.MATCH_PARENT))
 
-        gestureBtn = GestureIconButton(context).apply {
-            contentDescription = "ジェスチャー入力モード"
-            setOnClickListener { callbacks.onEnterGestureMode() }
+        // Official Sleipnir bottom-left #2: Maximize / Fullscreen button (long-press -> Gesture pad)
+        fullscreenBtn = SleipnirFullscreenIconView(context).apply {
+            contentDescription = "全画面表示"
+            exitMode = false
+            setOnClickListener { callbacks.onToggleFullscreen() }
+            setOnLongClickListener {
+                callbacks.onEnterGestureMode()
+                true
+            }
         }
-        addView(gestureBtn, LayoutParams(btnW, LayoutParams.MATCH_PARENT))
+        addView(fullscreenBtn, LayoutParams(btnW, LayoutParams.MATCH_PARENT))
 
         tabsRow = LinearLayout(context).apply {
             orientation = HORIZONTAL
@@ -99,10 +107,11 @@ class TabBarView(
         val dark = snapshot.settings.darkMode
         setBackgroundColor(if (dark) Color.parseColor("#2B2B2B") else Color.parseColor("#D5D8DD"))
 
+        val barBg = if (dark) Color.parseColor("#2B2B2B") else Color.parseColor("#D5D8DD")
         val iconCol = if (dark) Color.parseColor("#9DA3AC") else Color.parseColor("#4A4F57")
         gridBtn.setIconColor(iconCol)
-        gestureBtn.setIconColor(iconCol)
-        gestureBtn.visibility = if (snapshot.settings.gesturePadVisible) View.VISIBLE else View.GONE
+        fullscreenBtn.setIconColor(iconCol, barBg)
+        fullscreenBtn.visibility = View.VISIBLE
         addBtn.setTextColor(iconCol)
 
         val groupTabs = snapshot.tabsInActiveGroup()
@@ -386,62 +395,6 @@ class TabBarView(
             val s = 6f * density
             canvas.drawLine(cx - s, cy - s * 0.4f, cx, cy + s * 0.5f, chevronPaint)
             canvas.drawLine(cx, cy + s * 0.5f, cx + s, cy - s * 0.4f, chevronPaint)
-        }
-    }
-
-    private inner class GridIconButton(context: Context) : View(context) {
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#9DA3AC")
-            style = Paint.Style.FILL
-        }
-
-        fun setIconColor(c: Int) {
-            paint.color = c
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val cell = 4.5f * density
-            val gap = 2.2f * density
-            val total = cell * 3 + gap * 2
-            val startX = (width - total) / 2f
-            val startY = (height - total) / 2f
-            for (r in 0..2) {
-                for (c in 0..2) {
-                    val l = startX + c * (cell + gap)
-                    val t = startY + r * (cell + gap)
-                    canvas.drawRect(l, t, l + cell, t + cell, paint)
-                }
-            }
-        }
-    }
-
-    private inner class GestureIconButton(context: Context) : View(context) {
-        private val rect = RectF()
-        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#9DA3AC")
-            style = Paint.Style.STROKE
-            strokeWidth = 2f * density
-        }
-        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.parseColor("#9DA3AC")
-            style = Paint.Style.FILL
-        }
-
-        fun setIconColor(c: Int) {
-            strokePaint.color = c
-            fillPaint.color = c
-            invalidate()
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            val size = 16f * density
-            val l = (width - size) / 2f
-            val t = (height - size) / 2f
-            rect.set(l, t, l + size, t + size)
-            canvas.drawRoundRect(rect, 2.5f * density, 2.5f * density, strokePaint)
-            val m = 4.5f * density
-            canvas.drawRect(l + m * 0.7f, t + m * 0.7f, l + size - m * 0.7f, t + size - m * 0.7f, fillPaint)
         }
     }
 }

@@ -338,6 +338,7 @@ object BrowserDialogs {
         onClearBrowserCache: () -> Unit,
         onExportBackup: () -> Unit,
         onImportBackup: (replace: Boolean) -> Unit,
+        onImportBookmarksHtml: () -> Unit,
         onEditGestures: () -> Unit,
         onSelectSearchEngine: () -> Unit,
     ) {
@@ -434,6 +435,9 @@ object BrowserDialogs {
                 }
                 .setNegativeButton("キャンセル", null)
                 .show()
+        }
+        addButton("本家Sleipnir等: HTMLブックマーク取込") {
+            onImportBookmarksHtml()
         }
         addButton("スマホ移行: バックアップ書き出し (JSON)") {
             onExportBackup()

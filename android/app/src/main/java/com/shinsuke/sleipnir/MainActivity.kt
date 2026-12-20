@@ -10,6 +10,8 @@ import android.graphics.Color
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.text.Editable
@@ -58,6 +60,17 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     private lateinit var gestureOverlay: GestureOverlayView
     private lateinit var tabBar: TabBarView
     private lateinit var fullscreenContainer: FrameLayout
+    private lateinit var fullscreenControlsBar: LinearLayout
+    private lateinit var fullscreenGridBtn: SleipnirGridIconView
+    private lateinit var fullscreenExitBtn: SleipnirFullscreenIconView
+    private var quickMenuSheet: QuickMenuSheet? = null
+    private var activeBookmarksDialog: android.app.Dialog? = null
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val hideFullscreenControlsRunnable = Runnable {
+        if (browserFullscreenMode && quickMenuSheet == null) {
+            fullscreenControlsBar.visibility = View.GONE
+        }
+    }
 
     private lateinit var webViewPool: TabWebViewPool
     private lateinit var snapshot: BrowserSnapshot
@@ -71,12 +84,20 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     private var browserFullscreenMode: Boolean = false
     private var backInvokedCallback: OnBackInvokedCallback? = null
     private var pendingStorageCallback: ((Boolean) -> Unit)? = null
+    private var cachedLeftInset: Int = 0
+    private var cachedTopInset: Int = 0
+    private var cachedRightInset: Int = 0
+    private var cachedBottomInset: Int = 0
+    private var cachedNavLeftInset: Int = 0
+    private var cachedNavRightInset: Int = 0
+    private var cachedNavBottomInset: Int = 0
 
     companion object {
         private const val REQ_FILE_CHOOSER = 1001
         private const val REQ_EXPORT_BACKUP = 1002
         private const val REQ_IMPORT_BACKUP = 1003
         private const val REQ_WRITE_STORAGE = 1004
+        private const val REQ_IMPORT_BOOKMARKS_HTML = 1005
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -312,6 +333,11 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             canScrollHorizontally = { dir -> webViewPool.canCurrentScrollHorizontally(dir) },
             onGestureAction = { action, _ -> executeGestureAction(action) },
         )
+        gestureOverlay.onAnyTouchDown = {
+            if (browserFullscreenMode && quickMenuSheet == null) {
+                showFullscreenControlsTemporarily()
+            }
+        }
         gestureOverlay.addView(
             webContainer,
             FrameLayout.LayoutParams(
@@ -344,22 +370,95 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
+        // Official Sleipnir fullscreen bottom-left floating controls (shown on touch, auto-hidden after 3.5s)
+        fullscreenControlsBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#E62B2B2B"))
+            elevation = 8f * d
+            val btnW = (48 * d).toInt()
+            val btnH = (48 * d).toInt()
+            fullscreenGridBtn = SleipnirGridIconView(this@MainActivity).apply {
+                contentDescription = "クイックメニュー"
+                setIconColor(Color.parseColor("#B0B5BC"))
+                setOnClickListener {
+                    uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
+                    onOpenQuickMenu()
+                }
+            }
+            fullscreenExitBtn = SleipnirFullscreenIconView(this@MainActivity).apply {
+                contentDescription = "全画面表示を終了"
+                exitMode = true
+                setIconColor(Color.parseColor("#B0B5BC"), Color.parseColor("#2B2B2B"))
+                setOnClickListener { setBrowserFullscreen(false) }
+            }
+            addView(fullscreenGridBtn, LinearLayout.LayoutParams(btnW, btnH))
+            addView(fullscreenExitBtn, LinearLayout.LayoutParams(btnW, btnH))
+        }
+        outerLayout.addView(
+            fullscreenControlsBar,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.START,
+            ),
+        )
         outerLayout.setOnApplyWindowInsetsListener { _, insets ->
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val sys = insets.getInsets(
+                val sysWithIme = insets.getInsets(
                     WindowInsets.Type.systemBars() or
                         WindowInsets.Type.displayCutout() or
                         WindowInsets.Type.ime(),
                 )
-                rootLayout.setPadding(sys.left, sys.top, sys.right, sys.bottom)
+                val navOnly = insets.getInsets(
+                    WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout(),
+                )
+                cachedLeftInset = sysWithIme.left
+                cachedTopInset = sysWithIme.top
+                cachedRightInset = sysWithIme.right
+                cachedBottomInset = sysWithIme.bottom
+                cachedNavLeftInset = navOnly.left
+                cachedNavRightInset = navOnly.right
+                cachedNavBottomInset = navOnly.bottom
+                if (browserFullscreenMode) {
+                    rootLayout.setPadding(navOnly.left, 0, navOnly.right, 0)
+                } else {
+                    rootLayout.setPadding(sysWithIme.left, sysWithIme.top, sysWithIme.right, sysWithIme.bottom)
+                }
+                val fLp = fullscreenControlsBar.layoutParams as? FrameLayout.LayoutParams
+                if (fLp != null && (fLp.leftMargin != navOnly.left || fLp.bottomMargin != navOnly.bottom)) {
+                    fLp.leftMargin = navOnly.left
+                    fLp.bottomMargin = navOnly.bottom
+                    fullscreenControlsBar.layoutParams = fLp
+                }
             } else {
                 @Suppress("DEPRECATION")
-                rootLayout.setPadding(
-                    insets.systemWindowInsetLeft,
-                    insets.systemWindowInsetTop,
-                    insets.systemWindowInsetRight,
-                    insets.systemWindowInsetBottom,
-                )
+                run {
+                    cachedLeftInset = insets.systemWindowInsetLeft
+                    cachedTopInset = insets.systemWindowInsetTop
+                    cachedRightInset = insets.systemWindowInsetRight
+                    cachedBottomInset = insets.systemWindowInsetBottom
+                    cachedNavLeftInset = cachedLeftInset
+                    cachedNavRightInset = cachedRightInset
+                    cachedNavBottomInset = cachedBottomInset
+                    if (browserFullscreenMode) {
+                        rootLayout.setPadding(cachedLeftInset, 0, cachedRightInset, 0)
+                    } else {
+                        rootLayout.setPadding(
+                            cachedLeftInset,
+                            cachedTopInset,
+                            cachedRightInset,
+                            cachedBottomInset,
+                        )
+                    }
+                    val fLp = fullscreenControlsBar.layoutParams as? FrameLayout.LayoutParams
+                    if (fLp != null && (fLp.leftMargin != cachedNavLeftInset || fLp.bottomMargin != cachedNavBottomInset)) {
+                        fLp.leftMargin = cachedNavLeftInset
+                        fLp.bottomMargin = cachedNavBottomInset
+                        fullscreenControlsBar.layoutParams = fLp
+                    }
+                }
             }
             insets
         }
@@ -606,6 +705,132 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         }
     }
 
+    private fun showFullscreenControlsTemporarily() {
+        uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
+        fullscreenControlsBar.visibility = View.VISIBLE
+        uiHandler.postDelayed(hideFullscreenControlsRunnable, 3500L)
+    }
+
+    override fun onOpenQuickMenu() {
+        if (quickMenuSheet != null) {
+            closeQuickMenu()
+            return
+        }
+        if (isEditingUrl) exitUrlEditMode()
+        uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
+        if (browserFullscreenMode) {
+            fullscreenControlsBar.visibility = View.GONE
+        }
+        val sheet = QuickMenuSheet(
+            context = this,
+            isFullscreen = browserFullscreenMode,
+            isDesktopMode = snapshot.activeTab()?.desktopMode == true,
+            initialLeftInset = cachedNavLeftInset,
+            initialRightInset = cachedNavRightInset,
+            initialBottomInset = cachedNavBottomInset,
+            onAction = { act -> executeQuickMenuAction(act) },
+            onEdit = {
+                AlertDialog.Builder(this)
+                    .setTitle("クイックメニュー設定")
+                    .setItems(arrayOf("ブラウザ設定を開く", "ジェスチャ設定を開く")) { _, w ->
+                        when (w) {
+                            0 -> showSettings()
+                            1 -> openGestureConfigScreen()
+                        }
+                    }
+                    .setNegativeButton("閉じる", null)
+                    .show()
+            },
+            onDismiss = { closeQuickMenu() },
+        )
+        quickMenuSheet = sheet
+        outerLayout.addView(
+            sheet,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+    }
+
+    private fun closeQuickMenu() {
+        val sheet = quickMenuSheet ?: return
+        quickMenuSheet = null
+        outerLayout.removeView(sheet)
+        if (browserFullscreenMode) {
+            showFullscreenControlsTemporarily()
+        }
+    }
+
+    private fun executeQuickMenuAction(actionId: String) {
+        when (actionId) {
+            "toggle_desktop_mode" -> executeGestureAction("toggle_desktop_mode")
+            "restore_closed_tab" -> dispatchAndRender("restore_closed_tab", reloadTab = true)
+            "new_tab" -> onNewTab()
+            "exit_app" -> {
+                webViewPool.saveScrollPositions()
+                RustBridge.ioExecutor.execute {
+                    try {
+                        RustBridge.nativeFlushState(300L)
+                    } catch (_: Throwable) {
+                    }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            finishAffinity()
+                        }
+                    }
+                }
+            }
+            "encoding" -> showEncodingPicker()
+            "share" -> shareCurrentPage()
+            "toggle_fullscreen" -> setBrowserFullscreen(!browserFullscreenMode)
+            "find_in_page" -> openFindBar()
+            "go_back" -> {
+                val wv = webViewPool.getCurrentWebView()
+                if (wv != null && wv.canGoBack()) wv.goBack()
+            }
+            "go_forward" -> {
+                val wv = webViewPool.getCurrentWebView()
+                if (wv != null && wv.canGoForward()) wv.goForward()
+            }
+            "tab_groups" -> onShowGroupDialog()
+            "focus_search" -> enterUrlEditMode()
+        }
+    }
+
+    private fun showEncodingPicker() {
+        val labels = arrayOf("UTF-8（標準）", "Shift_JIS", "EUC-JP", "ISO-2022-JP")
+        val charsets = arrayOf("UTF-8", "Shift_JIS", "EUC-JP", "ISO-2022-JP")
+        AlertDialog.Builder(this)
+            .setTitle("文字エンコード")
+            .setItems(labels) { _, which ->
+                val wv = webViewPool.getCurrentWebView() ?: return@setItems
+                wv.settings.defaultTextEncodingName = charsets[which]
+                wv.reload()
+                Toast.makeText(this, "エンコード: ${charsets[which]}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("キャンセル", null)
+            .show()
+    }
+
+    private fun shareCurrentPage() {
+        val tab = snapshot.activeTab() ?: return
+        if (!UrlSecurity.isHttpOrHttps(tab.url)) {
+            Toast.makeText(this, "共有できるURLがありません", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, tab.title)
+            putExtra(Intent.EXTRA_TEXT, tab.url)
+        }
+        try {
+            startActivity(Intent.createChooser(intent, "共有"))
+        } catch (_: Exception) {
+            Toast.makeText(this, "共有アプリが見つかりません", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun setBrowserFullscreen(enabled: Boolean) {
         if (browserFullscreenMode == enabled) return
         browserFullscreenMode = enabled
@@ -631,17 +856,22 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                         View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
                     )
             }
+            showFullscreenControlsTemporarily()
+            rootLayout.setPadding(cachedLeftInset, 0, cachedRightInset, 0)
             val host = snapshot.activeTab()?.url?.let {
                 try { Uri.parse(it).host } catch (_: Exception) { null }
             } ?: ""
             Toast.makeText(
                 this,
-                "${if (host.isNotEmpty()) "$host - " else ""}全画面表示（右上角から斜めスワイプまたは戻るで解除）",
-                Toast.LENGTH_SHORT,
+                "${if (host.isNotEmpty()) "$host - " else ""}全画面表示を終了するには、全画面終了ボタンをタップ、または画面の右上から左下になぞります。",
+                Toast.LENGTH_LONG,
             ).show()
         } else {
+            uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
+            fullscreenControlsBar.visibility = View.GONE
             urlBar.visibility = View.VISIBLE
             tabBar.visibility = View.VISIBLE
+            rootLayout.setPadding(cachedLeftInset, cachedTopInset, cachedRightInset, cachedBottomInset)
             if (isPageLoading) {
                 progressBar.visibility = View.VISIBLE
             }
@@ -656,9 +886,12 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
 
     private fun openBookmarksDialog() {
         val cur = snapshot.activeTab()
-        BrowserDialogs.showBookmarksDialog(
+        activeBookmarksDialog?.let {
+            if (it.isShowing) it.dismiss()
+        }
+        activeBookmarksDialog = BookmarksScreen.show(
             context = this,
-            snapshot = snapshot,
+            getSnapshot = { snapshot },
             currentTitle = cur?.title ?: "",
             currentUrl = cur?.url ?: "",
             onOpenUrl = { url, bg ->
@@ -679,6 +912,32 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             },
             onCreateFolder = { name ->
                 dispatchAndRender("create_bookmark_folder", mapOf("name" to name))
+            },
+            onRemoveHistory = { id ->
+                dispatchAndRender("remove_history", mapOf("id" to id))
+            },
+            onClearHistory = {
+                dispatchAndRender("clear_history")
+            },
+            onRestoreClosedTab = {
+                dispatchAndRender("restore_closed_tab", reloadTab = true)
+            },
+            onImportHtmlBookmarks = {
+                startImportBookmarksHtml()
+            },
+            onLoadHistoryAsync = { cb ->
+                RustBridge.ioExecutor.execute {
+                    val list = try {
+                        RustBridge.fetchHistory()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed) {
+                            cb(list)
+                        }
+                    }
+                }
             },
         )
     }
@@ -821,6 +1080,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             },
             onExportBackup = { startExportBackup() },
             onImportBackup = { replace -> startImportBackup(replace) },
+            onImportBookmarksHtml = { startImportBookmarksHtml() },
             onEditGestures = { openGestureConfigScreen() },
             onSelectSearchEngine = { showSearchEnginePicker() },
         )
@@ -859,6 +1119,19 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             type = "*/*"
         }
         startActivityForResult(intent, REQ_IMPORT_BACKUP)
+    }
+
+    private fun startImportBookmarksHtml() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/html", "application/xhtml+xml", "*/*"))
+        }
+        try {
+            startActivityForResult(intent, REQ_IMPORT_BOOKMARKS_HTML)
+        } catch (_: Exception) {
+            Toast.makeText(this, "ファイル選択アプリが見つかりません", Toast.LENGTH_SHORT).show()
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -959,6 +1232,79 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     runOnUiThread {
                         if (isFinishing || isDestroyed) return@runOnUiThread
                         Toast.makeText(this, "読み込みエラー: ${e.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        } else if (requestCode == REQ_IMPORT_BOOKMARKS_HTML) {
+            RustBridge.ioExecutor.execute {
+                try {
+                    val maxBytes = 10 * 1024 * 1024
+                    var tooLarge = false
+                    val rawBytes = contentResolver.openInputStream(uri)?.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            total += n
+                            if (total > maxBytes) {
+                                tooLarge = true
+                                return@use null
+                            }
+                            out.write(buf, 0, n)
+                        }
+                        out.toByteArray()
+                    }
+                    val html = rawBytes?.let { bytes ->
+                        // Try strict UTF-8 first, then fall back to Shift_JIS (Windows-31J) for PC Sleipnir exports
+                        try {
+                            Charsets.UTF_8.newDecoder()
+                                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                                .decode(java.nio.ByteBuffer.wrap(bytes))
+                                .toString()
+                        } catch (_: Exception) {
+                            try {
+                                java.nio.charset.Charset.forName("Shift_JIS")
+                                    .decode(java.nio.ByteBuffer.wrap(bytes))
+                                    .toString()
+                            } catch (_: Exception) {
+                                String(bytes, Charsets.UTF_8)
+                            }
+                        }
+                    }
+                    if (tooLarge) {
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            Toast.makeText(this, "ファイルが大きすぎます (上限10MB)", Toast.LENGTH_LONG).show()
+                        }
+                        return@execute
+                    }
+                    if (!html.isNullOrBlank()) {
+                        val out = RustBridge.dispatch("import_bookmarks_html", mapOf("html" to html))
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (out.ok) {
+                                snapshot = out.snapshot
+                                applySnapshot(reloadActiveTab = false)
+                                val b = out.data?.optInt("bookmarks_imported", 0) ?: 0
+                                val f = out.data?.optInt("folders_created", 0) ?: 0
+                                val dup = out.data?.optInt("skipped_duplicates", 0) ?: 0
+                                Toast.makeText(
+                                    this,
+                                    "HTML取込完了: ブックマーク $b 件 / フォルダ $f 件（重複 $dup 件スキップ）",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            } else if (!out.error.isNullOrBlank()) {
+                                Toast.makeText(this, out.error, Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        Toast.makeText(this, "HTML読み込みエラー: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
             }
@@ -1151,6 +1497,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             return
         }
         if (isEditingUrl) exitUrlEditMode()
+        closeQuickMenu()
+        uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
+        fullscreenControlsBar.visibility = View.GONE
         gestureOverlay.cancelAllGestures()
         fullscreenContainer.removeAllViews()
         fullscreenContainer.addView(view)
@@ -1249,6 +1598,10 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     }
 
     private fun handleBackNavigation(): Boolean {
+        if (quickMenuSheet != null) {
+            closeQuickMenu()
+            return true
+        }
         if (fullscreenContainer.visibility == View.VISIBLE) {
             onHideCustomView()
             return true
@@ -1313,6 +1666,11 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     }
 
     override fun onDestroy() {
+        uiHandler.removeCallbacksAndMessages(null)
+        activeBookmarksDialog?.let {
+            if (it.isShowing) it.dismiss()
+        }
+        activeBookmarksDialog = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             backInvokedCallback?.let {
                 try {

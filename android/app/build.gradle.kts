@@ -11,8 +11,8 @@ android {
         applicationId = "com.shinsuke.sleipnir"
         minSdk = 26
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.0.5"
+        versionCode = 9
+        versionName = "1.0.8"
 
         ndk {
             val abiProp = project.findProperty("abiFilters") as String?
