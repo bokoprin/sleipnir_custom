@@ -1,8 +1,10 @@
 package com.shinsuke.sleipnir
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
@@ -68,11 +70,13 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     private var isPageLoading: Boolean = false
     private var browserFullscreenMode: Boolean = false
     private var backInvokedCallback: OnBackInvokedCallback? = null
+    private var pendingStorageCallback: ((Boolean) -> Unit)? = null
 
     companion object {
         private const val REQ_FILE_CHOOSER = 1001
         private const val REQ_EXPORT_BACKUP = 1002
         private const val REQ_IMPORT_BACKUP = 1003
+        private const val REQ_WRITE_STORAGE = 1004
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -616,6 +620,16 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     hide(WindowInsets.Type.systemBars())
                     systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 }
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    )
             }
             val host = snapshot.activeTab()?.url?.let {
                 try { Uri.parse(it).host } catch (_: Exception) { null }
@@ -633,6 +647,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 window.insetsController?.show(WindowInsets.Type.systemBars())
+            } else {
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
             }
         }
     }
@@ -863,6 +880,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     val json = out.data?.optString("backup_json", "") ?: ""
                     if (json.isEmpty()) {
                         runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
                             Toast.makeText(this, "バックアップ生成に失敗しました", Toast.LENGTH_SHORT).show()
                         }
                         return@execute
@@ -870,16 +888,19 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     val stream = contentResolver.openOutputStream(uri)
                     if (stream == null) {
                         runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
                             Toast.makeText(this, "出力先を開けませんでした", Toast.LENGTH_SHORT).show()
                         }
                         return@execute
                     }
                     stream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         Toast.makeText(this, "バックアップを書き出しました", Toast.LENGTH_SHORT).show()
                     }
                 } catch (e: Exception) {
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         Toast.makeText(this, "書き出しエラー: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -908,6 +929,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     }
                     if (tooLarge) {
                         runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
                             Toast.makeText(this, "ファイルが大きすぎます (上限10MB)", Toast.LENGTH_LONG).show()
                         }
                         return@execute
@@ -918,6 +940,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                             mapOf("json" to json, "replace" to replaceMode),
                         )
                         runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
                             if (out.ok) {
                                 if (replaceMode) {
                                     webViewPool.evictAll()
@@ -934,6 +957,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     }
                 } catch (e: Exception) {
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         Toast.makeText(this, "読み込みエラー: ${e.message}", Toast.LENGTH_LONG).show()
                     }
                 }
@@ -1061,16 +1085,16 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     }
 
     override fun onPageFinished(tabId: Long, url: String, title: String) {
+        val isIncognito = snapshot.tabs.firstOrNull { it.id == tabId }?.isIncognito ?: false
+        val shouldRecord = !isIncognito && url != "about:blank"
         RustBridge.dispatchLiteAsync(
             "update_tab_meta",
-            mapOf("tab_id" to tabId, "url" to url, "title" to title, "record_history" to true),
+            mapOf("tab_id" to tabId, "url" to url, "title" to title, "record_history" to shouldRecord),
         )
-        val prevCount = snapshot.historyCount
         snapshot = snapshot.copy(
             tabs = snapshot.tabs.map {
                 if (it.id == tabId) it.copy(url = url, title = title) else it
             },
-            historyCount = prevCount + 1,
             adblockBlockedCount = RustBridge.nativeGetAdblockCount(),
         )
         if (snapshot.activeTab()?.id == tabId) {
@@ -1093,15 +1117,28 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         tabBar.render(snapshot)
     }
 
-    override fun onOpenNewTabRequested(url: String, background: Boolean, incognito: Boolean) {
+    override fun onOpenNewTabRequested(
+        url: String,
+        background: Boolean,
+        incognito: Boolean,
+        referer: String?,
+    ) {
         if (!UrlSecurity.isSafeWebUrl(url)) return
-        val out = dispatchAndRender(
+        val out = RustBridge.dispatch(
             "open_tab",
             mapOf("url" to url, "background" to background, "incognito" to incognito),
-            reloadTab = !background,
         )
-        if (background) {
-            val newTabId = out.data?.optLong("tab_id", -1L) ?: -1L
+        val newTabId = out.data?.optLong("tab_id", -1L) ?: -1L
+        if (out.ok && newTabId != -1L && !referer.isNullOrBlank()) {
+            webViewPool.setTabReferer(newTabId, referer, targetUrl = url, incognito = incognito)
+        }
+        snapshot = out.snapshot
+        if (!out.ok && !out.error.isNullOrBlank()) {
+            Toast.makeText(this, out.error, Toast.LENGTH_SHORT).show()
+            return
+        }
+        applySnapshot(reloadActiveTab = !background)
+        if (background && newTabId != -1L) {
             out.snapshot.tabs.firstOrNull { it.id == newTabId }?.let { newTab ->
                 webViewPool.preloadBackgroundTab(newTab)
             }
@@ -1124,6 +1161,16 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                 hide(WindowInsets.Type.ime() or WindowInsets.Type.systemBars())
                 systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
         }
     }
 
@@ -1141,6 +1188,18 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                     hide(WindowInsets.Type.systemBars())
                     systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                 }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (!browserFullscreenMode) {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            } else {
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
             }
         }
     }
@@ -1163,6 +1222,31 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     override fun isHoldAndGoEnabled(): Boolean = snapshot.settings.holdAndGoEnabled
 
     override fun getCurrentTab(tabId: Long): TabItem? = snapshot.tabs.firstOrNull { it.id == tabId }
+
+    override fun onRequestStoragePermission(onResult: (Boolean) -> Unit) {
+        if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P ||
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        ) {
+            onResult(true)
+            return
+        }
+        pendingStorageCallback = onResult
+        requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_WRITE_STORAGE)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_WRITE_STORAGE) {
+            val cb = pendingStorageCallback
+            pendingStorageCallback = null
+            val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            cb?.invoke(granted)
+        }
+    }
 
     private fun handleBackNavigation(): Boolean {
         if (fullscreenContainer.visibility == View.VISIBLE) {
@@ -1238,6 +1322,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
             }
             backInvokedCallback = null
         }
+        pendingStorageCallback = null
         fileUploadCallback?.onReceiveValue(null)
         fileUploadCallback = null
         customViewCallback?.onCustomViewHidden()

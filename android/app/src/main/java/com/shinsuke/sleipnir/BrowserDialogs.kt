@@ -54,6 +54,11 @@ object BrowserDialogs {
         val root = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(24, 16, 24, 8)
+            addView(TextView(context).apply {
+                text = "${snapshot.activeGroup()?.name ?: "タブ"} (${groupTabs.size})"
+                textSize = 18f
+                setPadding(12, 8, 12, 12)
+            })
         }
         val btnRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -73,7 +78,6 @@ object BrowserDialogs {
         root.addView(btnRow)
 
         val dlg = AlertDialog.Builder(context)
-            .setTitle("${snapshot.activeGroup()?.name ?: "タブ"} (${groupTabs.size})")
             .setCustomTitle(root)
             .setItems(items) { _, idx ->
                 val target = groupTabs[idx]
@@ -166,13 +170,30 @@ object BrowserDialogs {
             .setPositiveButton("新規グループ") { _, _ ->
                 val input = EditText(context).apply { hint = "グループ名" }
                 val colors = arrayOf("#00B0FF", "#FF6D00", "#00E676", "#E040FB", "#FF5252")
+                val colorNames = arrayOf("シアン", "オレンジ", "グリーン", "パープル", "レッド")
                 val chosenColor = arrayOf(colors[0])
+                val radioGroup = android.widget.RadioGroup(context).apply {
+                    orientation = android.widget.RadioGroup.VERTICAL
+                    colorNames.forEachIndexed { i, label ->
+                        addView(android.widget.RadioButton(context).apply {
+                            id = View.generateViewId()
+                            text = label
+                            isChecked = i == 0
+                            setOnClickListener { chosenColor[0] = colors[i] }
+                        })
+                    }
+                }
+                val content = android.widget.ScrollView(context).apply {
+                    addView(LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(32, 16, 32, 8)
+                        addView(input)
+                        addView(radioGroup)
+                    })
+                }
                 AlertDialog.Builder(context)
                     .setTitle("グループ作成")
-                    .setView(input)
-                    .setSingleChoiceItems(arrayOf("シアン", "オレンジ", "グリーン", "パープル", "レッド"), 0) { _, w ->
-                        chosenColor[0] = colors[w]
-                    }
+                    .setView(content)
                     .setPositiveButton("作成") { _, _ ->
                         onCreateGroup(input.text.toString(), chosenColor[0])
                     }
@@ -197,7 +218,12 @@ object BrowserDialogs {
                 onRename(group.id, input.text.toString())
             }
             .setNeutralButton("グループ削除") { _, _ ->
-                onDelete(group.id)
+                AlertDialog.Builder(context)
+                    .setTitle("グループを削除")
+                    .setMessage("グループ「${group.name}」を削除しますか？\n（保護タブ以外は閉じたタブから復元できます）")
+                    .setPositiveButton("削除") { _, _ -> onDelete(group.id) }
+                    .setNegativeButton("キャンセル", null)
+                    .show()
             }
             .setNegativeButton("キャンセル", null)
             .show()
@@ -237,20 +263,34 @@ object BrowserDialogs {
             .setPositiveButton("現在ページを追加") { _, _ ->
                 val titleEt = EditText(context).apply { setText(currentTitle) }
                 val urlEt = EditText(context).apply { setText(currentUrl) }
-                val box = LinearLayout(context).apply {
-                    orientation = LinearLayout.VERTICAL
-                    setPadding(32, 16, 32, 16)
-                    addView(titleEt)
-                    addView(urlEt)
-                }
-                val folderNames = snapshot.bookmarkFolders.map { it.name }.toTypedArray()
                 val selFolder = longArrayOf(snapshot.bookmarkFolders.firstOrNull()?.id ?: 1L)
+                val radioGroup = android.widget.RadioGroup(context).apply {
+                    orientation = android.widget.RadioGroup.VERTICAL
+                    snapshot.bookmarkFolders.forEachIndexed { i, folder ->
+                        addView(android.widget.RadioButton(context).apply {
+                            id = View.generateViewId()
+                            text = folder.name
+                            isChecked = i == 0
+                            setOnClickListener { selFolder[0] = folder.id }
+                        })
+                    }
+                }
+                val content = android.widget.ScrollView(context).apply {
+                    addView(LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(32, 16, 32, 16)
+                        addView(titleEt)
+                        addView(urlEt)
+                        addView(TextView(context).apply {
+                            text = "保存先フォルダ"
+                            setPadding(0, 16, 0, 4)
+                        })
+                        addView(radioGroup)
+                    })
+                }
                 AlertDialog.Builder(context)
                     .setTitle("ブックマーク追加")
-                    .setView(box)
-                    .setSingleChoiceItems(folderNames, 0) { _, w ->
-                        selFolder[0] = snapshot.bookmarkFolders[w].id
-                    }
+                    .setView(content)
                     .setPositiveButton("保存") { _, _ ->
                         onAddBookmark(titleEt.text.toString(), urlEt.text.toString(), selFolder[0])
                     }

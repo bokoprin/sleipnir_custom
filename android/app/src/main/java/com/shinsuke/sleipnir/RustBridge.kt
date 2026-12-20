@@ -296,6 +296,11 @@ object RustBridge {
             }
         }
         if (start >= end) return false
+        // Trim trailing dots (FQDN form such as doubleclick.net.)
+        while (end > start && url[end - 1] == '.') {
+            end--
+        }
+        if (start >= end) return false
 
         // Walk host and each parent suffix from left to right without allocating substrings
         var labelStart = start
