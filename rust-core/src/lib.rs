@@ -14,7 +14,7 @@ use crate::state::{
     append_wal_record, now_unix_secs, read_wal_records, truncate_wal, BrowserState,
     WAL_COMPACT_BYTES, WAL_COMPACT_ENTRIES,
 };
-use crate::sync::{export_backup_json, import_backup_json};
+use crate::sync::{export_backup_json, import_backup_json, import_bookmarks_html};
 use crate::url_utils::{is_http_or_https, is_safe_web_url, normalize_input};
 use jni::objects::{JClass, JFloatArray, JString};
 use jni::sys::{jboolean, jfloat, jlong, jlongArray, jstring, JNI_FALSE, JNI_TRUE};
@@ -35,7 +35,7 @@ enum PersistMsg {
     AppendWal {
         cmd_json: String,
     },
-    RequestSnapshot,
+    FlushSnapshotNow,
     MarkDirty,
     RequestFlush {
         reply: mpsc::Sender<()>,
@@ -129,7 +129,15 @@ fn start_persist_worker(state_path: PathBuf) -> mpsc::Sender<PersistMsg> {
                             }
                         }
                     }
-                    PersistMsg::RequestSnapshot | PersistMsg::MarkDirty => {
+                    PersistMsg::FlushSnapshotNow => {
+                        flush_latest_snapshot(
+                            &state_path,
+                            &wal_path,
+                            &mut wal_entries,
+                            &mut snapshot_dirty,
+                        );
+                    }
+                    PersistMsg::MarkDirty => {
                         snapshot_dirty = true;
                     }
                     PersistMsg::RequestFlush { reply } => {
@@ -229,7 +237,7 @@ impl BrowserEngine {
     fn enqueue_persist(&self, cmd_json: &str, force_snapshot: bool) {
         if let Some(tx) = PERSIST_TX.get() {
             if force_snapshot {
-                let _ = tx.send(PersistMsg::RequestSnapshot);
+                let _ = tx.send(PersistMsg::FlushSnapshotNow);
             } else {
                 let _ = tx.send(PersistMsg::AppendWal {
                     cmd_json: cmd_json.to_string(),
@@ -387,6 +395,9 @@ enum Command {
         json: String,
         #[serde(default)]
         replace: bool,
+    },
+    ImportBookmarksHtml {
+        html: String,
     },
 }
 
@@ -1003,6 +1014,19 @@ impl BrowserEngine {
                 match import_backup_json(&mut self.state, &json, replace) {
                     Ok(summary) => {
                         adblock_dirty = true;
+                        data = serde_json::to_value(summary).ok();
+                        should_persist = true;
+                        force_snapshot = true;
+                    }
+                    Err(e) => {
+                        ok = false;
+                        error = Some(e);
+                    }
+                }
+            }
+            Command::ImportBookmarksHtml { html } => {
+                match import_bookmarks_html(&mut self.state, &html) {
+                    Ok(summary) => {
                         data = serde_json::to_value(summary).ok();
                         should_persist = true;
                         force_snapshot = true;
