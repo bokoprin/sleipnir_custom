@@ -13,7 +13,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
-import android.graphics.Canvas
+import android.graphics.Rect
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.view.PixelCopy
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -249,15 +252,13 @@ class TabWebViewPool(
             level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN
         ) {
             thumbnails.clear()
+            lastThumbCaptureMs.clear()
             val iter = pool.entries.iterator()
             while (iter.hasNext()) {
                 val entry = iter.next()
                 if (entry.key == currentTabId) continue
                 val wv = entry.value
-                RustBridge.dispatchLiteAsync(
-                    "update_tab_scroll",
-                    mapOf("tab_id" to entry.key, "scroll_y" to wv.scrollY),
-                )
+                RustBridge.updateTabScrollAsync(entry.key, wv.scrollY)
                 pendingScrollRestores.remove(entry.key)
                 iter.remove()
                 destroyWebView(wv)
@@ -272,25 +273,59 @@ class TabWebViewPool(
         }
     }
 
+    private val thumbThread = HandlerThread("sleipnir-thumb").apply { start() }
+    private val thumbHandler = Handler(thumbThread.looper)
+    private val lastThumbCaptureMs = HashMap<Long, Long>()
+    private val locBuf = IntArray(2)
+
     fun getThumbnail(tabId: Long): Bitmap? = if (incognitoTabIds.contains(tabId)) null else thumbnails[tabId]
 
+    /**
+     * Captures a downscaled tab thumbnail asynchronously via hardware PixelCopy (API 26+)
+     * off the UI thread with 300ms per-tab debounce, eliminating synchronous `WebView.draw(canvas)` jank.
+     */
     fun captureThumbnail(tabId: Long) {
         if (incognitoTabIds.contains(tabId)) return
+        val now = SystemClock.uptimeMillis()
+        val prevMs = lastThumbCaptureMs[tabId] ?: 0L
+        if (now - prevMs < 300L) return
         val wv = pool[tabId] ?: return
-        if (wv.width <= 0 || wv.height <= 0) return
+        if (!wv.isAttachedToWindow || wv.visibility != View.VISIBLE || wv.width <= 0 || wv.height <= 0) return
+        val window = (context as? Activity)?.window ?: return
+        val decor = window.decorView
+        if (decor.width <= 0 || decor.height <= 0) return
+        lastThumbCaptureMs[tabId] = now
         try {
+            wv.getLocationInWindow(locBuf)
+            val left = locBuf[0].coerceIn(0, decor.width)
+            val top = locBuf[1].coerceIn(0, decor.height)
+            val right = (locBuf[0] + wv.width).coerceIn(0, decor.width)
+            val bottom = (locBuf[1] + wv.height).coerceIn(0, decor.height)
+            val srcRect = Rect(left, top, right, bottom)
+            if (srcRect.isEmpty) return
             val targetW = 160
             val targetH = 88
             val bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.RGB_565)
-            val canvas = Canvas(bmp)
-            val scaleX = targetW.toFloat() / wv.width.toFloat()
-            val scaleY = targetH.toFloat() / wv.height.toFloat()
-            val scale = maxOf(scaleX, scaleY)
-            canvas.scale(scale, scale)
-            canvas.translate(-wv.scrollX.toFloat(), -wv.scrollY.toFloat())
-            wv.draw(canvas)
-            thumbnails[tabId] = bmp
-        } catch (_: Exception) {
+            PixelCopy.request(
+                window,
+                srcRect,
+                bmp,
+                { copyResult ->
+                    if (copyResult == PixelCopy.SUCCESS) {
+                        mainHandler.post {
+                            if (!incognitoTabIds.contains(tabId) && pool.containsKey(tabId)) {
+                                thumbnails[tabId] = bmp
+                            } else {
+                                bmp.recycle()
+                            }
+                        }
+                    } else {
+                        bmp.recycle()
+                    }
+                },
+                thumbHandler,
+            )
+        } catch (_: Throwable) {
         }
     }
 
@@ -462,6 +497,7 @@ class TabWebViewPool(
         pendingReloadTabs.remove(tabId)
         navGenerations.remove(tabId)
         thumbnails.remove(tabId)
+        lastThumbCaptureMs.remove(tabId)
         incognitoTabIds.remove(tabId)
         tabReferers.remove(tabId)
         closeViewerPort(tabId)
@@ -477,6 +513,7 @@ class TabWebViewPool(
         pendingReloadTabs.clear()
         navGenerations.clear()
         thumbnails.clear()
+        lastThumbCaptureMs.clear()
         incognitoTabIds.clear()
         tabReferers.clear()
         closeAllViewerPorts()
@@ -491,6 +528,7 @@ class TabWebViewPool(
         for (tv in temps) {
             destroyWebView(tv)
         }
+        thumbThread.quitSafely()
     }
 
     fun onPauseAll() {
@@ -503,10 +541,7 @@ class TabWebViewPool(
 
     fun saveScrollPositions() {
         for ((tid, wv) in pool) {
-            RustBridge.dispatchLiteAsync(
-                "update_tab_scroll",
-                mapOf("tab_id" to tid, "scroll_y" to wv.scrollY),
-            )
+            RustBridge.updateTabScrollAsync(tid, wv.scrollY)
         }
     }
 
@@ -527,10 +562,7 @@ class TabWebViewPool(
             val entry = iter.next()
             if (entry.key == currentTabId) continue
             val wv = entry.value
-            RustBridge.dispatchLiteAsync(
-                "update_tab_scroll",
-                mapOf("tab_id" to entry.key, "scroll_y" to wv.scrollY),
-            )
+            RustBridge.updateTabScrollAsync(entry.key, wv.scrollY)
             pendingScrollRestores.remove(entry.key)
             closeViewerPort(entry.key)
             iter.remove()

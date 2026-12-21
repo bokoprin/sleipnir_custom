@@ -80,6 +80,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var pendingImportReplace: Boolean = false
     private var lastTabBarBottom: Boolean = true
+    private var lastAppliedDarkMode: Boolean? = null
     private var isEditingUrl: Boolean = false
     private var isPageLoading: Boolean = false
     private var browserFullscreenMode: Boolean = false
@@ -527,37 +528,40 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         }
 
         val dark = st.darkMode
-        val barBg = if (dark) Color.parseColor("#2C2C2C") else Color.parseColor("#F1F4F8")
-        val navBg = if (dark) Color.parseColor("#2B2B2B") else Color.parseColor("#D5D8DD")
         val textCol = if (dark) Color.WHITE else Color.parseColor("#15181E")
-        val hintCol = if (dark) Color.parseColor("#9AA0A6") else Color.parseColor("#6E7785")
-        val inputBg = if (dark) Color.parseColor("#383A3E") else Color.WHITE
+        if (lastAppliedDarkMode != dark) {
+            lastAppliedDarkMode = dark
+            val barBg = if (dark) Color.parseColor("#2C2C2C") else Color.parseColor("#F1F4F8")
+            val navBg = if (dark) Color.parseColor("#2B2B2B") else Color.parseColor("#D5D8DD")
+            val hintCol = if (dark) Color.parseColor("#9AA0A6") else Color.parseColor("#6E7785")
+            val inputBg = if (dark) Color.parseColor("#383A3E") else Color.WHITE
 
-        outerLayout.setBackgroundColor(barBg)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
-            window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
-        }
-        @Suppress("DEPRECATION")
-        run {
-            window.statusBarColor = barBg
-            window.navigationBarColor = navBg
-        }
+            outerLayout.setBackgroundColor(barBg)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                window.insetsController?.setSystemBarsAppearance(if (dark) 0 else mask, mask)
+            }
+            @Suppress("DEPRECATION")
+            run {
+                window.statusBarColor = barBg
+                window.navigationBarColor = navBg
+            }
 
-        urlBar.setBackgroundColor(barBg)
-        findBar.setBackgroundColor(barBg)
-        titleText.setTextColor(textCol)
-        subUrlText.setTextColor(hintCol)
-        urlInput.setBackgroundColor(inputBg)
-        urlInput.setTextColor(textCol)
-        urlInput.setHintTextColor(hintCol)
-        findInput.setTextColor(textCol)
-        findInput.setHintTextColor(hintCol)
-        searchIconBtn.setTextColor(textCol)
-        reloadBtn.setTextColor(textCol)
-        menuBtn.setTextColor(textCol)
-        searchEngineBadge.setTextColor(if (dark) Color.parseColor("#80D8FF") else Color.parseColor("#0277BD"))
+            urlBar.setBackgroundColor(barBg)
+            findBar.setBackgroundColor(barBg)
+            titleText.setTextColor(textCol)
+            subUrlText.setTextColor(hintCol)
+            urlInput.setBackgroundColor(inputBg)
+            urlInput.setTextColor(textCol)
+            urlInput.setHintTextColor(hintCol)
+            findInput.setTextColor(textCol)
+            findInput.setHintTextColor(hintCol)
+            searchIconBtn.setTextColor(textCol)
+            reloadBtn.setTextColor(textCol)
+            menuBtn.setTextColor(textCol)
+            searchEngineBadge.setTextColor(if (dark) Color.parseColor("#80D8FF") else Color.parseColor("#0277BD"))
+        }
         searchEngineBadge.text = snapshot.activeSearchEngine()?.name?.take(2) ?: "G"
 
         gestureOverlay.gestureEnabled = st.gestureEnabled
@@ -1339,10 +1343,22 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     // TabBarCallbacks
     override fun onSelectTab(tabId: Long) {
         if (findBar.visibility == View.VISIBLE) closeFindBar()
+        if (snapshot.activeTab()?.id == tabId) return
         snapshot.activeTab()?.let { webViewPool.captureThumbnail(it.id) }
         urlInput.clearFocus()
         webViewPool.saveScrollPositions()
-        dispatchAndRender("select_tab", mapOf("tab_id" to tabId), reloadTab = true)
+        val targetTab = snapshot.tabs.firstOrNull { it.id == tabId }
+        if (targetTab != null && RustBridge.selectTabFast(tabId)) {
+            snapshot = snapshot.copy(
+                activeGroupId = targetTab.groupId,
+                groups = snapshot.groups.map { g ->
+                    if (g.id == targetTab.groupId) g.copy(activeTabId = tabId) else g
+                },
+            )
+            applySnapshot(reloadActiveTab = true)
+        } else {
+            dispatchAndRender("select_tab", mapOf("tab_id" to tabId), reloadTab = true)
+        }
     }
 
     override fun onCloseTab(tabId: Long) {
@@ -1410,7 +1426,18 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         if (persist) {
             webViewPool.saveScrollPositions()
         }
-        dispatchAndRender("switch_relative_tab", mapOf("delta" to delta, "persist" to persist), reloadTab = true)
+        val newTabId = RustBridge.switchRelativeTabFast(delta, persist)
+        if (newTabId != -1L) {
+            val activeGid = snapshot.activeGroupId
+            snapshot = snapshot.copy(
+                groups = snapshot.groups.map { g ->
+                    if (g.id == activeGid) g.copy(activeTabId = newTabId) else g
+                },
+            )
+            applySnapshot(reloadActiveTab = true)
+        } else {
+            dispatchAndRender("switch_relative_tab", mapOf("delta" to delta, "persist" to persist), reloadTab = true)
+        }
     }
 
     override fun onToggleFullscreen() {
@@ -1439,10 +1466,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     }
 
     override fun onPageStarted(tabId: Long, url: String) {
-        RustBridge.dispatchLiteAsync(
-            "update_tab_meta",
-            mapOf("tab_id" to tabId, "url" to url, "record_history" to false),
-        )
+        RustBridge.updateTabMetaAsync(tabId, url, null, false)
         snapshot = snapshot.copy(
             tabs = snapshot.tabs.map { if (it.id == tabId) it.copy(url = url) else it },
         )
@@ -1458,10 +1482,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     override fun onPageFinished(tabId: Long, url: String, title: String) {
         val isIncognito = snapshot.tabs.firstOrNull { it.id == tabId }?.isIncognito ?: false
         val shouldRecord = !isIncognito && url != "about:blank"
-        RustBridge.dispatchLiteAsync(
-            "update_tab_meta",
-            mapOf("tab_id" to tabId, "url" to url, "title" to title, "record_history" to shouldRecord),
-        )
+        RustBridge.updateTabMetaAsync(tabId, url, title, shouldRecord)
         snapshot = snapshot.copy(
             tabs = snapshot.tabs.map {
                 if (it.id == tabId) it.copy(url = url, title = title) else it
@@ -1475,10 +1496,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     }
 
     override fun onTitleReceived(tabId: Long, title: String) {
-        RustBridge.dispatchLiteAsync(
-            "update_tab_meta",
-            mapOf("tab_id" to tabId, "title" to title, "record_history" to false),
-        )
+        RustBridge.updateTabMetaAsync(tabId, null, title, false)
         snapshot = snapshot.copy(
             tabs = snapshot.tabs.map { if (it.id == tabId) it.copy(title = title) else it },
         )

@@ -191,6 +191,18 @@ object RustBridge {
     external fun nativeDispatchLite(commandJson: String): String?
 
     @JvmStatic
+    external fun nativeSelectTab(tabId: Long): Boolean
+
+    @JvmStatic
+    external fun nativeSwitchRelativeTab(delta: Int, persist: Boolean): Long
+
+    @JvmStatic
+    external fun nativeUpdateTabScroll(tabId: Long, scrollY: Int)
+
+    @JvmStatic
+    external fun nativeUpdateTabMeta(tabId: Long, url: String?, title: String?, recordHistory: Boolean)
+
+    @JvmStatic
     external fun nativeFlushState(timeoutMs: Long): Boolean
 
     @JvmStatic
@@ -302,6 +314,40 @@ object RustBridge {
         try {
             nativeClearImgCache()
         } catch (_: Throwable) {
+        }
+    }
+
+    /** Zero-JSON primitive tab selection (no JSON parse/serialize round-trip). */
+    fun selectTabFast(tabId: Long): Boolean = try {
+        nativeSelectTab(tabId)
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Zero-JSON primitive relative tab switch. Returns new active tab ID, or -1L on failure. */
+    fun switchRelativeTabFast(delta: Int, persist: Boolean): Long = try {
+        nativeSwitchRelativeTab(delta, persist)
+    } catch (_: Throwable) {
+        -1L
+    }
+
+    /** Zero-JSON async scroll persistence on background IO thread. */
+    fun updateTabScrollAsync(tabId: Long, scrollY: Int) {
+        ioExecutor.execute {
+            try {
+                nativeUpdateTabScroll(tabId, scrollY)
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    /** Zero-JSON async tab metadata & history update on background IO thread. */
+    fun updateTabMetaAsync(tabId: Long, url: String?, title: String?, recordHistory: Boolean) {
+        ioExecutor.execute {
+            try {
+                nativeUpdateTabMeta(tabId, url, title, recordHistory)
+            } catch (_: Throwable) {
+            }
         }
     }
 
