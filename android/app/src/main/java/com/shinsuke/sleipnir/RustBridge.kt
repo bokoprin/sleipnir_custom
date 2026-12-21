@@ -225,6 +225,86 @@ object RustBridge {
     @JvmStatic
     external fun nativeGetAdblockCount(): Long
 
+    @JvmStatic
+    external fun nativeInitImgCache(cacheDir: String)
+
+    @JvmStatic
+    external fun nativeIsCacheableImageUrl(url: String): Boolean
+
+    @JvmStatic
+    external fun nativeRewriteImageUrl(url: String): String?
+
+    @JvmStatic
+    external fun nativeGetCachedImagePath(url: String): String?
+
+    @JvmStatic
+    external fun nativeFetchImageBytes(url: String): ByteArray?
+
+    @JvmStatic
+    external fun nativePrefetchImages(urls: Array<String>, generation: Long, highPriority: Boolean)
+
+    @JvmStatic
+    external fun nativeAdvancePrefetchGen(): Long
+
+    @JvmStatic
+    external fun nativeTrimImgCache(aggressive: Boolean)
+
+    @JvmStatic
+    external fun nativeClearImgCache()
+
+    fun initImgCache(cacheDir: String) {
+        try {
+            nativeInitImgCache(cacheDir)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun rewriteImageUrl(url: String): String? = try {
+        nativeRewriteImageUrl(url)
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun getCachedImagePath(url: String): String? = try {
+        nativeGetCachedImagePath(url)
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun fetchImageBytes(url: String): ByteArray? = try {
+        nativeFetchImageBytes(url)
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun prefetchImagesAsync(urls: Array<String>, generation: Long, highPriority: Boolean = false) {
+        if (urls.isEmpty()) return
+        try {
+            nativePrefetchImages(urls, generation, highPriority)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun advancePrefetchGen(): Long = try {
+        nativeAdvancePrefetchGen()
+    } catch (_: Throwable) {
+        1L
+    }
+
+    fun trimImgCache(aggressive: Boolean) {
+        try {
+            nativeTrimImgCache(aggressive)
+        } catch (_: Throwable) {
+        }
+    }
+
+    fun clearImgCache() {
+        try {
+            nativeClearImgCache()
+        } catch (_: Throwable) {
+        }
+    }
+
     fun init(storagePath: String): DispatchOutcome {
         val out = parseResponse(nativeInit(storagePath))
         refreshAdblockFilter()

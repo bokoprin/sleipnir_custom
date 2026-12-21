@@ -37,7 +37,7 @@ import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 
-class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
+class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBridgeCallbacks {
 
     private lateinit var outerLayout: FrameLayout
     private lateinit var rootLayout: LinearLayout
@@ -63,6 +63,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
     private lateinit var fullscreenControlsBar: LinearLayout
     private lateinit var fullscreenGridBtn: SleipnirGridIconView
     private lateinit var fullscreenExitBtn: SleipnirFullscreenIconView
+    private lateinit var nativeImageViewer: NativeImageViewerOverlay
     private var quickMenuSheet: QuickMenuSheet? = null
     private var activeBookmarksDialog: android.app.Dialog? = null
     private val uiHandler = Handler(Looper.getMainLooper())
@@ -105,9 +106,11 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
 
         val initOut = RustBridge.init(filesDir.absolutePath)
         snapshot = initOut.snapshot
+        RustBridge.initImgCache(cacheDir.absolutePath)
+        ImageProxyClient.installServiceWorkerHook()
 
         buildUi()
-        webViewPool = TabWebViewPool(this, webContainer, this)
+        webViewPool = TabWebViewPool(this, webContainer, this, this)
         applySnapshot(reloadActiveTab = true)
         webViewPool.schedulePrewarm()
 
@@ -402,6 +405,25 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.START,
+            ),
+        )
+        nativeImageViewer = NativeImageViewerOverlay(
+            context = this,
+            onSaveImage = { url, ref ->
+                val isIncog = snapshot.activeTab()?.isIncognito ?: false
+                webViewPool.downloadImageUrl(url, ref, isIncog)
+            },
+            onClosed = {
+                if (browserFullscreenMode) {
+                    showFullscreenControlsTemporarily()
+                }
+            },
+        )
+        outerLayout.addView(
+            nativeImageViewer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
         outerLayout.setOnApplyWindowInsetsListener { _, insets ->
@@ -1077,6 +1099,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
                 webViewPool.getCurrentWebView()?.clearCache(true)
                 CookieManager.getInstance().removeAllCookies(null)
                 WebStorage.getInstance().deleteAllData()
+                Thread({
+                    RustBridge.clearImgCache()
+                }, "sleipnir-img-clear").apply { isDaemon = true }.start()
             },
             onExportBackup = { startExportBackup() },
             onImportBackup = { replace -> startImportBackup(replace) },
@@ -1597,7 +1622,46 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         }
     }
 
+    // ViewerBridgeCallbacks (called from WebMessagePort -> marshal to UI thread)
+    override fun onOpenViewer(
+        pages: List<ViewerPage>,
+        startIndex: Int,
+        pageReferer: String?,
+        artworkId: String?,
+    ) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (snapshot.activeTab()?.isIncognito == true) return@runOnUiThread
+            closeQuickMenu()
+            uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
+            fullscreenControlsBar.visibility = View.GONE
+            nativeImageViewer.open(pages, startIndex, pageReferer, artworkId)
+        }
+    }
+
+    override fun onUpdateViewerPages(
+        pages: List<ViewerPage>,
+        artworkId: String?,
+        selectedIndex: Int?,
+    ) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (snapshot.activeTab()?.isIncognito == true) return@runOnUiThread
+            nativeImageViewer.updatePages(pages, artworkId, selectedIndex)
+        }
+    }
+
+    override fun onPrefetchUrls(urls: Array<String>) {
+        if (snapshot.activeTab()?.isIncognito == true) return
+        val gen = RustBridge.advancePrefetchGen()
+        RustBridge.prefetchImagesAsync(urls, gen, highPriority = false)
+    }
+
     private fun handleBackNavigation(): Boolean {
+        if (::nativeImageViewer.isInitialized && nativeImageViewer.isOpen) {
+            nativeImageViewer.close()
+            return true
+        }
         if (quickMenuSheet != null) {
             closeQuickMenu()
             return true
@@ -1642,6 +1706,11 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         if (::webViewPool.isInitialized) {
             webViewPool.trimMemory(level)
         }
+        val aggressive = level >= TRIM_MEMORY_RUNNING_LOW
+        RustBridge.trimImgCache(aggressive)
+        if (::nativeImageViewer.isInitialized) {
+            nativeImageViewer.trimMemory(aggressive)
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -1650,10 +1719,17 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         if (::webViewPool.isInitialized) {
             webViewPool.trimMemory(TRIM_MEMORY_RUNNING_LOW)
         }
+        RustBridge.trimImgCache(aggressive = true)
+        if (::nativeImageViewer.isInitialized) {
+            nativeImageViewer.trimMemory(aggressive = true)
+        }
     }
 
     override fun onResume() {
         super.onResume()
+        if (::nativeImageViewer.isInitialized) {
+            nativeImageViewer.onHostResume()
+        }
         webViewPool.onResumeActive()
     }
 
@@ -1685,6 +1761,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks {
         fileUploadCallback = null
         customViewCallback?.onCustomViewHidden()
         customViewCallback = null
+        if (::nativeImageViewer.isInitialized) {
+            nativeImageViewer.destroy()
+        }
         webViewPool.evictAll()
         super.onDestroy()
     }

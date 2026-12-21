@@ -143,6 +143,7 @@ class TabWebViewPool(
     private val context: Context,
     private val container: FrameLayout,
     private val callbacks: WebViewHostCallbacks,
+    private val viewerBridgeCallbacks: ViewerBridgeCallbacks,
 ) {
     private val pool = LinkedHashMap<Long, WebView>(8, 0.75f, true)
     private val thumbnails = object : LinkedHashMap<Long, Bitmap>(24, 0.75f, true) {
@@ -463,6 +464,7 @@ class TabWebViewPool(
         thumbnails.remove(tabId)
         incognitoTabIds.remove(tabId)
         tabReferers.remove(tabId)
+        closeViewerPort(tabId)
         val wv = pool.remove(tabId) ?: return
         destroyWebView(wv)
     }
@@ -477,6 +479,7 @@ class TabWebViewPool(
         thumbnails.clear()
         incognitoTabIds.clear()
         tabReferers.clear()
+        closeAllViewerPorts()
         discardWarmWebView()
         val all = pool.values.toList()
         pool.clear()
@@ -529,13 +532,42 @@ class TabWebViewPool(
                 mapOf("tab_id" to entry.key, "scroll_y" to wv.scrollY),
             )
             pendingScrollRestores.remove(entry.key)
+            closeViewerPort(entry.key)
             iter.remove()
             destroyWebView(wv)
         }
     }
 
+    private val viewerPorts = HashMap<Long, android.webkit.WebMessagePort>()
+
+    private fun closeViewerPort(tabId: Long) {
+        val port = viewerPorts.remove(tabId) ?: return
+        try {
+            port.close()
+        } catch (_: Throwable) {
+        }
+    }
+
+    private fun closeAllViewerPorts() {
+        val ports = viewerPorts.values.toList()
+        viewerPorts.clear()
+        for (p in ports) {
+            try {
+                p.close()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    fun downloadImageUrl(url: String, referer: String?, incognito: Boolean) {
+        val ua = getCurrentWebView()?.settings?.userAgentString
+        enqueueDownload(url, ua, null, "image/*", incognito, referer)
+    }
+
     private fun destroyCrashedWebView(wv: WebView) {
         (wv.parent as? ViewGroup)?.removeView(wv)
+        val tid = pool.entries.firstOrNull { it.value === wv }?.key
+        if (tid != null) closeViewerPort(tid)
         wv.setOnLongClickListener(null)
         wv.setDownloadListener(null)
         wv.webChromeClient = null
@@ -546,6 +578,8 @@ class TabWebViewPool(
 
     private fun destroyWebView(wv: WebView) {
         (wv.parent as? ViewGroup)?.removeView(wv)
+        val tid = pool.entries.firstOrNull { it.value === wv }?.key
+        if (tid != null) closeViewerPort(tid)
         wv.setOnLongClickListener(null)
         wv.setDownloadListener(null)
         wv.webChromeClient = null
@@ -655,7 +689,7 @@ class TabWebViewPool(
                         ByteArrayInputStream(EMPTY_BYTES),
                     )
                 }
-                return null
+                return ImageProxyClient.interceptImageRequest(request, tab.isIncognito)
             }
 
             override fun shouldOverrideUrlLoading(
@@ -677,6 +711,7 @@ class TabWebViewPool(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 val u = url ?: return
+                closeViewerPort(tab.id)
                 val newHost = extractHostSafe(u)
                 currentHost = newHost
                 val bound = tabReferers[tab.id]
@@ -696,6 +731,23 @@ class TabWebViewPool(
                 crashedTabs.remove(tab.id)
                 val t = view?.title?.takeIf { it.isNotBlank() } ?: u
                 callbacks.onPageFinished(tab.id, u, t)
+                closeViewerPort(tab.id)
+                if (!tab.isIncognito && view != null) {
+                    val pageUrlSnapshot = u
+                    val port = SiteInjector.injectWithChannel(view, u, isIncognito = false) { msg ->
+                        val isActive = pool[tab.id] === getCurrentWebView() && currentTabId == tab.id
+                        ViewerMessageHandler.handleMessage(
+                            messageJson = msg,
+                            isIncognito = tab.isIncognito,
+                            isActiveTab = isActive,
+                            fallbackPageUrl = pageUrlSnapshot,
+                            callbacks = viewerBridgeCallbacks,
+                        )
+                    }
+                    if (port != null) {
+                        viewerPorts[tab.id] = port
+                    }
+                }
                 val restore = activeScrollRestoreTarget.remove(tab.id)
                 val curGen = navGenerations[tab.id] ?: 0
                 if (restore != null && restore.first > 0 && view != null && restore.second == curGen) {
@@ -713,6 +765,7 @@ class TabWebViewPool(
                 detail: RenderProcessGoneDetail?,
             ): Boolean {
                 if (view != null) {
+                    closeViewerPort(tab.id)
                     pool.remove(tab.id)
                     destroyCrashedWebView(view)
                 }
