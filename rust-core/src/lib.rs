@@ -1,6 +1,8 @@
 pub mod adblock;
 pub mod bookmarks;
 pub mod gesture;
+pub mod img_cache;
+pub mod site_rules;
 pub mod state;
 pub mod sync;
 pub mod url_utils;
@@ -16,8 +18,8 @@ use crate::state::{
 };
 use crate::sync::{export_backup_json, import_backup_json, import_bookmarks_html};
 use crate::url_utils::{is_http_or_https, is_safe_web_url, normalize_input};
-use jni::objects::{JClass, JFloatArray, JString};
-use jni::sys::{jboolean, jfloat, jlong, jlongArray, jstring, JNI_FALSE, JNI_TRUE};
+use jni::objects::{JClass, JFloatArray, JObjectArray, JString};
+use jni::sys::{jboolean, jbyteArray, jfloat, jlong, jlongArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -1360,6 +1362,165 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeGetAdblockCou
     _class: JClass<'local>,
 ) -> jlong {
     adblock_counter().load(std::sync::atomic::Ordering::Relaxed) as jlong
+}
+
+// =========================================================================
+// High-speed Image Cache & Site Rules JNI (Pixiv / X static CDNs)
+// =========================================================================
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeInitImgCache<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    cache_dir: JString<'local>,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if let Some(dir) = get_string(&mut env, &cache_dir) {
+            if !dir.is_empty() {
+                img_cache::init_img_cache(PathBuf::from(dir));
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeIsCacheableImageUrl<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    url: JString<'local>,
+) -> jboolean {
+    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(u) = get_string(&mut env, &url) else {
+            return false;
+        };
+        site_rules::is_supported_image_host(&u)
+    }))
+    .unwrap_or(false);
+    if ok { JNI_TRUE } else { JNI_FALSE }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeRewriteImageUrl<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    url: JString<'local>,
+) -> jstring {
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let u = get_string(&mut env, &url)?;
+        site_rules::rewrite_image_url_for_webview(&u)
+    }))
+    .ok()
+    .flatten();
+    match out {
+        Some(rewritten) => to_jstring(&mut env, &rewritten),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeGetCachedImagePath<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    url: JString<'local>,
+) -> jstring {
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mgr = img_cache::get_img_cache()?;
+        let u = get_string(&mut env, &url)?;
+        mgr.get_cached_disk_path(&u)
+    }))
+    .ok()
+    .flatten();
+    match out {
+        Some(path) => to_jstring(&mut env, &path),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeFetchImageBytes<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    url: JString<'local>,
+) -> jbyteArray {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mgr = img_cache::get_img_cache()?;
+        let u = get_string(&mut env, &url)?;
+        let (arc, _mime) = mgr.fetch_image(&u)?;
+        let arr = env.byte_array_from_slice(&arc).ok()?;
+        Some(arr.into_raw())
+    }));
+    match result {
+        Ok(Some(ptr)) => ptr,
+        _ => {
+            let _ = env.exception_clear();
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativePrefetchImages<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    urls: JObjectArray<'local>,
+    generation: jlong,
+    high_priority: jboolean,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Some(mgr) = img_cache::get_img_cache() else {
+            return;
+        };
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return;
+        }
+        let len = env.get_array_length(&urls).unwrap_or(0).clamp(0, 64);
+        let mut list = Vec::with_capacity(len as usize);
+        for i in 0..len {
+            if let Ok(obj) = env.get_object_array_element(&urls, i) {
+                let js = JString::from(obj);
+                if let Some(s) = get_string(&mut env, &js) {
+                    if !s.is_empty() {
+                        list.push(s);
+                    }
+                }
+            }
+        }
+        if !list.is_empty() {
+            mgr.enqueue_prefetch(list, generation.max(0) as u64, high_priority == JNI_TRUE);
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeAdvancePrefetchGen<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) -> jlong {
+    img_cache::get_img_cache()
+        .map(|m| m.advance_generation() as jlong)
+        .unwrap_or(1)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeTrimImgCache<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    aggressive: jboolean,
+) {
+    if let Some(mgr) = img_cache::get_img_cache() {
+        mgr.trim_ram(aggressive == JNI_TRUE);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeClearImgCache<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+) {
+    if let Some(mgr) = img_cache::get_img_cache() {
+        mgr.clear_all();
+    }
 }
 
 #[cfg(test)]
