@@ -238,8 +238,10 @@ object SiteInjector {
     try {
       var parsed = new URL(u);
       if (parsed.hostname !== 'pbs.twimg.com' || parsed.pathname.indexOf('/media/') !== 0) return u;
+      var extMatch = parsed.pathname.match(/\.(jpg|jpeg|png|webp)$/i);
+      var targetFmt = fmt || parsed.searchParams.get('format') || (extMatch ? extMatch[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg');
       parsed.pathname = parsed.pathname.replace(/\.(jpg|jpeg|png|webp)$/i, '');
-      parsed.searchParams.set('format', fmt);
+      parsed.searchParams.set('format', targetFmt);
       parsed.searchParams.set('name', name);
       return parsed.toString();
     } catch (e) {
@@ -272,7 +274,7 @@ object SiteInjector {
       pages.push({
         previewUrl: med,
         highResUrl: toXUrl(u, 'jpg', 'large'),
-        origUrl: toXUrl(u, 'jpg', 'orig')
+        origUrl: toXUrl(u, null, 'orig')
       });
     }
     if (pages.length === 0 || !matchedClicked) return false;

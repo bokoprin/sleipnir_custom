@@ -136,8 +136,7 @@ class NativeImageViewerOverlay(
             setPadding((22 * density).toInt(), (8 * density).toInt(), (22 * density).toInt(), (8 * density).toInt())
             setOnClickListener {
                 val p = pages.getOrNull(currentIndex) ?: return@setOnClickListener
-                val target = if (preferOriginal) p.origUrl else p.highResUrl
-                onSaveImage(target, pageReferer)
+                onSaveImage(p.origUrl, pageReferer)
             }
         }
         bottomBar.addView(qualityBtn)
