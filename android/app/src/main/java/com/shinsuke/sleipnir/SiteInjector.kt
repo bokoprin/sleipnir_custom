@@ -219,14 +219,21 @@ object SiteInjector {
     }
   }
 
-  // Lightweight CSS (content-visibility + minor animation throttling without breaking video/ugoira)
+  // Lightweight CSS: apply content-visibility ONLY on X tweets.
+  // On Pixiv, generic selectors (li[class*="sc-"], section[role="region"]) collapse/overlap
+  // the footer text ("お知らせ 利用規約 ... 日本語 English ...") across artwork images.
   try {
-    var style = document.createElement('style');
-    style.id = 'sleipnir-lite-css';
-    style.textContent = isX
-      ? 'article[data-testid="tweet"]{content-visibility:auto;contain-intrinsic-size:auto 280px;}'
-      : 'li[class*="sc-"],section[role="region"]{content-visibility:auto;contain-intrinsic-size:auto 240px;}';
-    (document.head || document.documentElement).appendChild(style);
+    var existingStyle = document.getElementById('sleipnir-lite-css');
+    if (isX) {
+      if (!existingStyle) {
+        var style = document.createElement('style');
+        style.id = 'sleipnir-lite-css';
+        style.textContent = 'article[data-testid="tweet"]{content-visibility:auto;contain-intrinsic-size:auto 280px;}';
+        (document.head || document.documentElement).appendChild(style);
+      }
+    } else if (existingStyle && existingStyle.parentNode) {
+      existingStyle.parentNode.removeChild(existingStyle);
+    }
   } catch (e) {}
 
   function isTargetImgUrl(u) {
