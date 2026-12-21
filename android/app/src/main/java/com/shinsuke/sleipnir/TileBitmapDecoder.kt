@@ -47,15 +47,17 @@ class TileBitmapDecoder(
         var page: ViewerPage,
         @Volatile var previewBitmap: Bitmap? = null,
         @Volatile var highResBitmap: Bitmap? = null,
+        @Volatile var fallbackBitmap: Bitmap? = null,
         @Volatile var tileFrame: TileFrame? = null,
         var regionDecoder: BitmapRegionDecoder? = null,
         var regionDecoderUrl: String? = null,
     ) {
-        fun bestBitmap(): Bitmap? = highResBitmap ?: previewBitmap
+        fun bestBitmap(): Bitmap? = highResBitmap ?: previewBitmap ?: fallbackBitmap
 
         fun clearBitmapsOnly() {
             previewBitmap = null
             highResBitmap = null
+            fallbackBitmap = null
             tileFrame = null
         }
     }
@@ -93,11 +95,18 @@ class TileBitmapDecoder(
             pages = newPages
             preferOriginal = preferOrig
 
+            var carriedFallback: Bitmap? = null
             val iter = slots.entries.iterator()
             while (iter.hasNext()) {
                 val (idx, entry) = iter.next()
                 val newPage = newPages.getOrNull(idx)
                 if (newPage == null || entry.page.previewUrl != newPage.previewUrl) {
+                    if (idx == currentIndex && newPage != null) {
+                        val prevBmp = entry.bestBitmap()
+                        if (prevBmp != null && !prevBmp.isRecycled) {
+                            carriedFallback = prevBmp
+                        }
+                    }
                     detachRegionDecoderLocked(entry)?.let { toRecycle.add(it) }
                     entry.clearBitmapsOnly()
                     iter.remove()
@@ -110,6 +119,14 @@ class TileBitmapDecoder(
                         detachRegionDecoderLocked(entry)?.let { toRecycle.add(it) }
                     }
                 }
+            }
+
+            if (carriedFallback != null && currentIndex in newPages.indices && !slots.containsKey(currentIndex)) {
+                slots[currentIndex] = SlotEntry(
+                    index = currentIndex,
+                    page = newPages[currentIndex],
+                    fallbackBitmap = carriedFallback,
+                )
             }
         }
         recycleDecodersAsync(toRecycle)
@@ -209,6 +226,7 @@ class TileBitmapDecoder(
                         val cur = slots[index] ?: return@synchronized false
                         if (cur !== slot || cur.page != page) return@synchronized false
                         cur.previewBitmap = bmp
+                        cur.fallbackBitmap = null
                         true
                     }
                     if (updated) {
@@ -244,6 +262,7 @@ class TileBitmapDecoder(
             val cur = slots[index] ?: return@synchronized false
             if (cur !== expectedSlot || cur.page != expectedPage) return@synchronized false
             cur.highResBitmap = decoded.first
+            cur.fallbackBitmap = null
             true
         }
         if (updated) {

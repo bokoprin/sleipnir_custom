@@ -46,6 +46,12 @@ class NativeImageViewerOverlay(
     private var preferOriginal: Boolean = false
     private var uiVisible: Boolean = true
     private var bgAlpha: Int = 255
+    private var pendingReveal: Boolean = false
+    private val revealTimeoutRunnable = Runnable {
+        if (pendingReveal) {
+            revealNow()
+        }
+    }
 
     private val decoder: TileBitmapDecoder
     private val canvasView: ZoomableImageCanvas
@@ -55,7 +61,7 @@ class NativeImageViewerOverlay(
     private val qualityBtn: TextView
 
     val isOpen: Boolean
-        get() = visibility == View.VISIBLE
+        get() = visibility == View.VISIBLE || pendingReveal
 
     init {
         visibility = View.GONE
@@ -163,6 +169,7 @@ class NativeImageViewerOverlay(
 
     fun open(newPages: List<ViewerPage>, startIndex: Int, referer: String?, artworkId: String? = null) {
         if (newPages.isEmpty()) return
+        removeCallbacks(revealTimeoutRunnable)
         pages = newPages
         currentIndex = startIndex.coerceIn(0, newPages.lastIndex)
         currentArtworkId = artworkId
@@ -174,7 +181,18 @@ class NativeImageViewerOverlay(
         bottomBar.visibility = View.VISIBLE
         updateCounter()
         canvasView.resetTransform()
+        pendingReveal = true
         decoder.setPages(newPages, currentIndex, preferOriginal)
+        if (decoder.getSlot(currentIndex)?.bestBitmap() != null) {
+            revealNow()
+        } else {
+            postDelayed(revealTimeoutRunnable, 350L)
+        }
+    }
+
+    private fun revealNow() {
+        removeCallbacks(revealTimeoutRunnable)
+        pendingReveal = false
         visibility = View.VISIBLE
         requestApplyInsets()
         canvasView.invalidate()
@@ -196,6 +214,8 @@ class NativeImageViewerOverlay(
 
     fun close() {
         if (!isOpen) return
+        removeCallbacks(revealTimeoutRunnable)
+        pendingReveal = false
         visibility = View.GONE
         currentArtworkId = null
         canvasView.resetTransform()
@@ -217,6 +237,10 @@ class NativeImageViewerOverlay(
     }
 
     private fun handleSlotUpdated(idx: Int) {
+        if (pendingReveal && idx == currentIndex && decoder.getSlot(currentIndex)?.bestBitmap() != null) {
+            revealNow()
+            return
+        }
         if (isOpen && idx in (currentIndex - 1)..(currentIndex + 1)) {
             canvasView.invalidate()
         }
