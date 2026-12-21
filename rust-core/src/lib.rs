@@ -19,7 +19,7 @@ use crate::state::{
 use crate::sync::{export_backup_json, import_backup_json, import_bookmarks_html};
 use crate::url_utils::{is_http_or_https, is_safe_web_url, normalize_input};
 use jni::objects::{JClass, JFloatArray, JObjectArray, JString};
-use jni::sys::{jboolean, jbyteArray, jfloat, jlong, jlongArray, jstring, JNI_FALSE, JNI_TRUE};
+use jni::sys::{jboolean, jbyteArray, jfloat, jint, jlong, jlongArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -169,6 +169,13 @@ pub struct BrowserEngine {
 
 impl BrowserEngine {
     pub fn init(storage_path: PathBuf) -> Self {
+        Self::init_internal(storage_path, false).0
+    }
+
+    /// Initializes the engine. When `defer_compact` is true (used on Android cold start),
+    /// skips synchronous `fsync` compaction and returns `true` as the second tuple element
+    /// so the background persist worker can compact asynchronously.
+    fn init_internal(storage_path: PathBuf, defer_compact: bool) -> (Self, bool) {
         let state_path = storage_path.join("state.json");
         let wal_path = storage_path.join("state.wal");
         let (state, needs_persist, loaded_from_primary) =
@@ -184,7 +191,8 @@ impl BrowserEngine {
         for rec in wal_records {
             let _ = engine.apply_command_str(&rec, true, false);
         }
-        if needs_persist || replayed {
+        let needs_compact = needs_persist || replayed;
+        if needs_compact && !defer_compact {
             // Never overwrite `.bak` with a corrupted primary `state.json`
             if engine
                 .state
@@ -193,8 +201,9 @@ impl BrowserEngine {
             {
                 truncate_wal(&engine.wal_path);
             }
+            return (engine, false);
         }
-        engine
+        (engine, needs_compact)
     }
 
     pub fn persist(&self) -> Result<(), String> {
@@ -411,16 +420,97 @@ fn default_color() -> String {
     "#00B0FF".to_string()
 }
 
+/// Zero-allocation fast scan for top-level `"cmd"` key before acquiring RwLock.
+/// Tracks brace depth and skips escaped JSON strings so nested values like `{"title":"\"cmd\":\"get_state\""}`
+/// are never misclassified as read-only.
 fn is_readonly_cmd(cmd_json: &str) -> bool {
-    // Fast check before falling back to write lock
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(cmd_json) {
-        matches!(
-            v.get("cmd").and_then(|c| c.as_str()),
-            Some("get_state" | "get_history" | "export_backup")
-        )
-    } else {
-        false
+    let bytes = cmd_json.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut escape = false;
+
+    while i < len {
+        let b = bytes[i];
+        if in_str {
+            if escape {
+                escape = false;
+            } else if b == b'\\' {
+                escape = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'"' if depth == 1 => {
+                let key_start = i + 1;
+                let mut k = key_start;
+                let mut key_esc = false;
+                while k < len {
+                    let kb = bytes[k];
+                    if key_esc {
+                        key_esc = false;
+                    } else if kb == b'\\' {
+                        key_esc = true;
+                    } else if kb == b'"' {
+                        break;
+                    }
+                    k += 1;
+                }
+                if k >= len {
+                    return false;
+                }
+                let is_cmd_key = &bytes[key_start..k] == b"cmd";
+                i = k + 1;
+                if is_cmd_key {
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i >= len || bytes[i] != b':' {
+                        return false;
+                    }
+                    i += 1;
+                    while i < len && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if i >= len || bytes[i] != b'"' {
+                        return false;
+                    }
+                    let val_start = i + 1;
+                    let mut v = val_start;
+                    while v < len && bytes[v] != b'"' && bytes[v] != b'\\' {
+                        v += 1;
+                    }
+                    if v >= len || bytes[v] != b'"' {
+                        return false;
+                    }
+                    let val = &bytes[val_start..v];
+                    return val == b"get_state"
+                        || val == b"get_history"
+                        || val == b"export_backup";
+                }
+            }
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
     }
+    false
 }
 
 #[derive(Serialize)]
@@ -1080,6 +1170,9 @@ fn error_json(msg: &str) -> String {
 }
 
 fn get_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
+    if s.is_null() {
+        return None;
+    }
     if env.exception_check().unwrap_or(false) {
         let _ = env.exception_clear();
         return None;
@@ -1095,13 +1188,18 @@ fn get_string(env: &mut JNIEnv, s: &JString) -> Option<String> {
 
 fn ensure_engine_and_workers(path: &Path) -> &'static RwLock<BrowserEngine> {
     ENGINE.get_or_init(|| {
-        let engine = BrowserEngine::init(path.to_path_buf());
+        // Defer WAL compaction to the background persist worker so cold start never blocks on fsync.
+        let (engine, needs_compact) = BrowserEngine::init_internal(path.to_path_buf(), true);
         replace_adblocker(
             engine.state.settings.adblock_enabled,
             engine.state.adblock_custom_domains.clone(),
             engine.state.adblock_whitelist.clone(),
         );
-        let _ = PERSIST_TX.set(start_persist_worker(engine.state_path.clone()));
+        let tx = start_persist_worker(engine.state_path.clone());
+        if needs_compact {
+            let _ = tx.send(PersistMsg::MarkDirty);
+        }
+        let _ = PERSIST_TX.set(tx);
         RwLock::new(engine)
     })
 }
@@ -1174,6 +1272,144 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeDispatchLite<
     dispatch_jni(&mut env, &command_json, true)
 }
 
+// =========================================================================
+// Zero-JSON Direct Primitive JNI Exports (Hot-Path State Mutations)
+// =========================================================================
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeSelectTab<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    tab_id: jlong,
+) -> jboolean {
+    if tab_id < 0 {
+        return JNI_FALSE;
+    }
+    let Some(lock) = ENGINE.get() else {
+        return JNI_FALSE;
+    };
+    let Ok(mut guard) = lock.write() else {
+        return JNI_FALSE;
+    };
+    let tid = tab_id as u64;
+    if guard.state.select_tab(tid) {
+        let is_incog = guard
+            .state
+            .tabs
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.is_incognito)
+            .unwrap_or(false);
+        if !is_incog {
+            guard.mark_persist_dirty();
+        }
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeSwitchRelativeTab<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    delta: jint,
+    persist: jboolean,
+) -> jlong {
+    let Some(lock) = ENGINE.get() else {
+        return -1;
+    };
+    let Ok(mut guard) = lock.write() else {
+        return -1;
+    };
+    if let Some(tid) = guard.state.switch_relative_tab(delta as isize) {
+        if persist == JNI_TRUE {
+            let is_incog = guard
+                .state
+                .tabs
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.is_incognito)
+                .unwrap_or(false);
+            if !is_incog {
+                guard.mark_persist_dirty();
+            }
+        }
+        tid as jlong
+    } else {
+        -1
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeUpdateTabScroll<'local>(
+    _env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    tab_id: jlong,
+    scroll_y: jint,
+) {
+    if tab_id < 0 {
+        return;
+    }
+    let Some(lock) = ENGINE.get() else {
+        return;
+    };
+    let Ok(mut guard) = lock.write() else {
+        return;
+    };
+    let tid = tab_id as u64;
+    let clamped = scroll_y.max(0);
+    let mut dirty = false;
+    if let Some(t) = guard.state.tabs.iter_mut().find(|t| t.id == tid) {
+        if t.scroll_y != clamped {
+            t.scroll_y = clamped;
+            if !t.is_incognito {
+                dirty = true;
+            }
+        }
+    }
+    if dirty {
+        guard.mark_persist_dirty();
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeUpdateTabMeta<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    tab_id: jlong,
+    url: JString<'local>,
+    title: JString<'local>,
+    record_history: jboolean,
+) {
+    if tab_id < 0 {
+        return;
+    }
+    let url_opt = get_string(&mut env, &url);
+    let title_opt = get_string(&mut env, &title);
+    let Some(lock) = ENGINE.get() else {
+        return;
+    };
+    let Ok(mut guard) = lock.write() else {
+        return;
+    };
+    let rec = record_history == JNI_TRUE;
+    let tid = tab_id as u64;
+    let is_incog = guard
+        .state
+        .tabs
+        .iter()
+        .find(|t| t.id == tid)
+        .map(|t| t.is_incognito)
+        .unwrap_or(false);
+    guard
+        .state
+        .update_tab_meta(tid, url_opt, title_opt, rec && !is_incog);
+    if rec && !is_incog {
+        guard.mark_persist_dirty();
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeFlushState<'local>(
     _env: JNIEnv<'local>,
@@ -1203,18 +1439,15 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeShouldBlockUr
     url: JString<'local>,
     page_host: JString<'local>,
 ) -> jboolean {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(blocker) = get_adblocker_snapshot() else {
-            return false;
-        };
-        let req_url = get_string(&mut env, &url).unwrap_or_default();
-        let host = get_string(&mut env, &page_host).unwrap_or_default();
-        blocker.should_block(&req_url, &host)
-    }));
-
-    match result {
-        Ok(true) => JNI_TRUE,
-        _ => JNI_FALSE,
+    let Some(blocker) = get_adblocker_snapshot() else {
+        return JNI_FALSE;
+    };
+    let req_url = get_string(&mut env, &url).unwrap_or_default();
+    let host = get_string(&mut env, &page_host).unwrap_or_default();
+    if blocker.should_block(&req_url, &host) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
     }
 }
 
@@ -1239,21 +1472,21 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeGetAdblockBlo
     env: JNIEnv<'local>,
     _class: JClass<'local>,
 ) -> jlongArray {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let blocker = get_adblocker_snapshot()?;
-        let words = blocker.export_bloom_words();
-        let mut buf = [0i64; BLOOM_WORDS];
-        for (dst, &src) in buf.iter_mut().zip(words.iter()) {
-            *dst = src as i64;
-        }
-        let arr = env.new_long_array(BLOOM_WORDS as i32).ok()?;
-        env.set_long_array_region(&arr, 0, &buf).ok()?;
-        Some(arr.into_raw())
-    }));
-    match result {
-        Ok(Some(ptr)) => ptr,
-        _ => std::ptr::null_mut(),
+    let Some(blocker) = get_adblocker_snapshot() else {
+        return std::ptr::null_mut();
+    };
+    let words = blocker.export_bloom_words();
+    let mut buf = [0i64; BLOOM_WORDS];
+    for (dst, &src) in buf.iter_mut().zip(words.iter()) {
+        *dst = src as i64;
     }
+    let Ok(arr) = env.new_long_array(BLOOM_WORDS as i32) else {
+        return std::ptr::null_mut();
+    };
+    if env.set_long_array_region(&arr, 0, &buf).is_err() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
 }
 
 #[no_mangle]
@@ -1294,7 +1527,12 @@ fn recognize_gesture_jni<'local>(
     view_h_dp: f32,
     allow_disabled_for_record: bool,
 ) -> jstring {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let result: Result<String, String> = (|| {
+        if points_flat.is_null() {
+            return Ok(
+                "{\"pattern\":\"\",\"action\":\"none\",\"label\":\"未割り当て\"}".to_string(),
+            );
+        }
         if env.exception_check().unwrap_or(false) {
             return Err("pending JNI exception".to_string());
         }
@@ -1321,11 +1559,11 @@ fn recognize_gesture_jni<'local>(
             allow_disabled_for_record,
         );
         serde_json::to_string(&res).map_err(|e| e.to_string())
-    }));
+    })();
 
     match result {
-        Ok(Ok(json)) => to_jstring(env, &json),
-        _ => to_jstring(
+        Ok(json) => to_jstring(env, &json),
+        Err(_) => to_jstring(
             env,
             "{\"pattern\":\"\",\"action\":\"none\",\"label\":\"未割り当て\"}",
         ),
@@ -1338,22 +1576,16 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeNormalizeInpu
     _class: JClass<'local>,
     input: JString<'local>,
 ) -> jstring {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let raw = get_string(&mut env, &input).unwrap_or_default();
-        let tmpl = if let Some(lock) = ENGINE.get() {
-            lock.read()
-                .map(|g| g.state.active_search_template())
-                .unwrap_or_else(|_| "https://www.google.com/search?q=%s".to_string())
-        } else {
-            "https://www.google.com/search?q=%s".to_string()
-        };
-        normalize_input(&raw, &tmpl)
-    }));
-
-    match result {
-        Ok(out) => to_jstring(&mut env, &out),
-        Err(_) => to_jstring(&mut env, "about:blank"),
-    }
+    let raw = get_string(&mut env, &input).unwrap_or_default();
+    let tmpl = if let Some(lock) = ENGINE.get() {
+        lock.read()
+            .map(|g| g.state.active_search_template())
+            .unwrap_or_else(|_| "https://www.google.com/search?q=%s".to_string())
+    } else {
+        "https://www.google.com/search?q=%s".to_string()
+    };
+    let out = normalize_input(&raw, &tmpl);
+    to_jstring(&mut env, &out)
 }
 
 #[no_mangle]
@@ -1374,13 +1606,11 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeInitImgCache<
     _class: JClass<'local>,
     cache_dir: JString<'local>,
 ) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Some(dir) = get_string(&mut env, &cache_dir) {
-            if !dir.is_empty() {
-                img_cache::init_img_cache(PathBuf::from(dir));
-            }
+    if let Some(dir) = get_string(&mut env, &cache_dir) {
+        if !dir.is_empty() {
+            img_cache::init_img_cache(PathBuf::from(dir));
         }
-    }));
+    }
 }
 
 #[no_mangle]
@@ -1389,14 +1619,14 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeIsCacheableIm
     _class: JClass<'local>,
     url: JString<'local>,
 ) -> jboolean {
-    let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(u) = get_string(&mut env, &url) else {
-            return false;
-        };
-        site_rules::is_supported_image_host(&u)
-    }))
-    .unwrap_or(false);
-    if ok { JNI_TRUE } else { JNI_FALSE }
+    let Some(u) = get_string(&mut env, &url) else {
+        return JNI_FALSE;
+    };
+    if site_rules::is_supported_image_host(&u) {
+        JNI_TRUE
+    } else {
+        JNI_FALSE
+    }
 }
 
 #[no_mangle]
@@ -1405,13 +1635,10 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeRewriteImageU
     _class: JClass<'local>,
     url: JString<'local>,
 ) -> jstring {
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let u = get_string(&mut env, &url)?;
-        site_rules::rewrite_image_url_for_webview(&u)
-    }))
-    .ok()
-    .flatten();
-    match out {
+    let Some(u) = get_string(&mut env, &url) else {
+        return std::ptr::null_mut();
+    };
+    match site_rules::rewrite_image_url_for_webview(&u) {
         Some(rewritten) => to_jstring(&mut env, &rewritten),
         None => std::ptr::null_mut(),
     }
@@ -1423,14 +1650,13 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeGetCachedImag
     _class: JClass<'local>,
     url: JString<'local>,
 ) -> jstring {
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mgr = img_cache::get_img_cache()?;
-        let u = get_string(&mut env, &url)?;
-        mgr.get_cached_disk_path(&u)
-    }))
-    .ok()
-    .flatten();
-    match out {
+    let Some(mgr) = img_cache::get_img_cache() else {
+        return std::ptr::null_mut();
+    };
+    let Some(u) = get_string(&mut env, &url) else {
+        return std::ptr::null_mut();
+    };
+    match mgr.get_cached_disk_path(&u) {
         Some(path) => to_jstring(&mut env, &path),
         None => std::ptr::null_mut(),
     }
@@ -1442,16 +1668,18 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativeFetchImageByt
     _class: JClass<'local>,
     url: JString<'local>,
 ) -> jbyteArray {
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mgr = img_cache::get_img_cache()?;
-        let u = get_string(&mut env, &url)?;
-        let (arc, _mime) = mgr.fetch_image(&u)?;
-        let arr = env.byte_array_from_slice(&arc).ok()?;
-        Some(arr.into_raw())
-    }));
-    match result {
-        Ok(Some(ptr)) => ptr,
-        _ => {
+    let Some(mgr) = img_cache::get_img_cache() else {
+        return std::ptr::null_mut();
+    };
+    let Some(u) = get_string(&mut env, &url) else {
+        return std::ptr::null_mut();
+    };
+    let Some((arc, _mime)) = mgr.fetch_image(&u) else {
+        return std::ptr::null_mut();
+    };
+    match env.byte_array_from_slice(&arc) {
+        Ok(arr) => arr.into_raw(),
+        Err(_) => {
             let _ = env.exception_clear();
             std::ptr::null_mut()
         }
@@ -1466,30 +1694,31 @@ pub extern "system" fn Java_com_shinsuke_sleipnir_RustBridge_nativePrefetchImage
     generation: jlong,
     high_priority: jboolean,
 ) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Some(mgr) = img_cache::get_img_cache() else {
-            return;
-        };
-        if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_clear();
-            return;
-        }
-        let len = env.get_array_length(&urls).unwrap_or(0).clamp(0, 64);
-        let mut list = Vec::with_capacity(len as usize);
-        for i in 0..len {
-            if let Ok(obj) = env.get_object_array_element(&urls, i) {
-                let js = JString::from(obj);
-                if let Some(s) = get_string(&mut env, &js) {
-                    if !s.is_empty() {
-                        list.push(s);
-                    }
+    if urls.is_null() {
+        return;
+    }
+    let Some(mgr) = img_cache::get_img_cache() else {
+        return;
+    };
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+        return;
+    }
+    let len = env.get_array_length(&urls).unwrap_or(0).clamp(0, 64);
+    let mut list = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        if let Ok(obj) = env.get_object_array_element(&urls, i) {
+            let js = JString::from(obj);
+            if let Some(s) = get_string(&mut env, &js) {
+                if !s.is_empty() {
+                    list.push(s);
                 }
             }
         }
-        if !list.is_empty() {
-            mgr.enqueue_prefetch(list, generation.max(0) as u64, high_priority == JNI_TRUE);
-        }
-    }));
+    }
+    if !list.is_empty() {
+        mgr.enqueue_prefetch(list, generation.max(0) as u64, high_priority == JNI_TRUE);
+    }
 }
 
 #[no_mangle]
@@ -1626,5 +1855,74 @@ mod tests {
         st.open_tab("https://keepme.example/page".to_string(), Some("Keep".to_string()), false, false, Some(g2));
         assert!(st.delete_group(g2));
         assert!(st.closed_tabs.iter().any(|c| c.url == "https://keepme.example/page"));
+    }
+
+    #[test]
+    fn test_hot_path_json_vs_primitive_bench() {
+        let dir = std::env::temp_dir().join(format!(
+            "sleipnir_bench_test_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut engine = BrowserEngine::init(dir.clone());
+        engine.local_adblocker = Some(Arc::new(AdBlocker::new(true, vec![], vec![])));
+
+        // Populate realistic state: 20 tabs + 50 bookmarks
+        for i in 0..20 {
+            engine.state.open_tab(
+                format!("https://example.org/article/{i}"),
+                Some(format!("Article Title Number {i} - Sleipnir")),
+                false,
+                false,
+                None,
+            );
+        }
+        for i in 0..50 {
+            let id = engine.state.alloc_id();
+            engine.state.bookmarks.push(BookmarkItem {
+                id,
+                title: format!("Bookmark {i}"),
+                url: format!("https://bookmark.example/{i}"),
+                folder_id: 1,
+                created_at: 1700000000,
+            });
+        }
+
+        // Verify zero-alloc is_readonly_cmd (including nested string spoofing rejection)
+        assert!(is_readonly_cmd(r#"{"cmd":"get_state"}"#));
+        assert!(is_readonly_cmd(r#" { "cmd" : "get_history" } "#));
+        assert!(!is_readonly_cmd(r#"{"cmd":"switch_relative_tab","delta":1}"#));
+        assert!(!is_readonly_cmd(r#"{"title":"\"cmd\":\"get_state\"","cmd":"open_tab","url":"https://x.com"}"#));
+
+        let iters = 2_000u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            let resp = engine
+                .apply_command_str(
+                    r#"{"cmd":"switch_relative_tab","delta":1,"persist":false}"#,
+                    false,
+                    false,
+                )
+                .unwrap();
+            std::hint::black_box(resp);
+        }
+        let json_ns = t0.elapsed().as_nanos() / iters as u128;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            let tid = engine.state.switch_relative_tab(1);
+            std::hint::black_box(tid);
+        }
+        let prim_ns = t1.elapsed().as_nanos() / iters as u128;
+
+        println!(
+            "switch_relative_tab JSON dispatch: {} ns/op vs primitive: {} ns/op ({:.1}x faster)",
+            json_ns,
+            prim_ns,
+            json_ns as f64 / prim_ns.max(1) as f64
+        );
+        assert!(prim_ns < json_ns);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -12,24 +12,43 @@ const FNV_OFFSET: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 const MIX_MUL: u64 = 0x517cc1b727220a95;
 
-/// Common two-label public suffixes for lightweight eTLD+1 extraction (zero dependencies).
-const TWO_LABEL_PUBLIC_SUFFIXES: &[&str] = &[
-    "co.jp", "ne.jp", "or.jp", "ac.jp", "go.jp", "ed.jp", "gr.jp", "lg.jp", "ad.jp",
-    "co.uk", "org.uk", "gov.uk", "ac.uk", "me.uk", "net.uk",
-    "com.au", "net.au", "org.au", "edu.au", "gov.au",
-    "co.nz", "net.nz", "org.nz",
-    "co.kr", "or.kr", "ne.kr", "go.kr", "ac.kr",
-    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn",
-    "com.tw", "net.tw", "org.tw",
-    "com.hk", "net.hk", "org.hk",
-    "com.sg", "net.sg", "org.sg",
-    "com.br", "net.br", "org.br",
-    "co.in", "net.in", "org.in",
-    "co.id", "or.id", "web.id",
-    "co.th", "in.th", "or.th",
-    "com.mx", "org.mx",
-    "co.za", "org.za",
-];
+/// Fast O(1) dispatch for common two-label public suffixes (zero linear scan).
+#[inline]
+fn is_two_label_public_suffix(last_two: &str) -> bool {
+    let b = last_two.as_bytes();
+    let len = b.len();
+    if len < 5 || len > 6 {
+        return false;
+    }
+    // Dispatch on last two bytes (ccTLD)
+    match (b[len - 2], b[len - 1]) {
+        (b'j', b'p') => matches!(
+            last_two,
+            "co.jp" | "ne.jp" | "or.jp" | "ac.jp" | "go.jp" | "ed.jp" | "gr.jp" | "lg.jp" | "ad.jp"
+        ),
+        (b'u', b'k') => matches!(
+            last_two,
+            "co.uk" | "org.uk" | "gov.uk" | "ac.uk" | "me.uk" | "net.uk"
+        ),
+        (b'a', b'u') => matches!(
+            last_two,
+            "com.au" | "net.au" | "org.au" | "edu.au" | "gov.au"
+        ),
+        (b'n', b'z') => matches!(last_two, "co.nz" | "net.nz" | "org.nz"),
+        (b'k', b'r') => matches!(last_two, "co.kr" | "or.kr" | "ne.kr" | "go.kr" | "ac.kr"),
+        (b'c', b'n') => matches!(last_two, "com.cn" | "net.cn" | "org.cn" | "gov.cn" | "edu.cn"),
+        (b't', b'w') => matches!(last_two, "com.tw" | "net.tw" | "org.tw"),
+        (b'h', b'k') => matches!(last_two, "com.hk" | "net.hk" | "org.hk"),
+        (b's', b'g') => matches!(last_two, "com.sg" | "net.sg" | "org.sg"),
+        (b'b', b'r') => matches!(last_two, "com.br" | "net.br" | "org.br"),
+        (b'i', b'n') => matches!(last_two, "co.in" | "net.in" | "org.in"),
+        (b'i', b'd') => matches!(last_two, "co.id" | "or.id" | "web.id"),
+        (b't', b'h') => matches!(last_two, "co.th" | "in.th" | "or.th"),
+        (b'm', b'x') => matches!(last_two, "com.mx" | "org.mx"),
+        (b'z', b'a') => matches!(last_two, "co.za" | "org.za"),
+        _ => false,
+    }
+}
 
 /// FNV-1a 64-bit hash for ASCII-lowercased bytes (must match Kotlin implementation bit-for-bit).
 #[inline]
@@ -57,21 +76,23 @@ pub fn registrable_domain(host: &str) -> &str {
     if h.is_empty() {
         return h;
     }
-    // Check if IPv4 literal or IPv6 literal
-    if h.contains(':') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+    let bytes = h.as_bytes();
+    // Fast IPv4/IPv6 check: only inspect when first byte is digit or ':' or contains ':'
+    if bytes[0].is_ascii_digit() && bytes.iter().all(|&b| b.is_ascii_digit() || b == b'.') {
         return h;
     }
-    let Some(last_dot) = h.rfind('.') else {
+    if bytes.contains(&b':') {
+        return h;
+    }
+    let Some(last_dot) = bytes.iter().rposition(|&b| b == b'.') else {
         return h;
     };
-    let before_last = &h[..last_dot];
-    let Some(second_dot) = before_last.rfind('.') else {
+    let Some(second_dot) = bytes[..last_dot].iter().rposition(|&b| b == b'.') else {
         return h;
     };
     let last_two = &h[second_dot + 1..];
-    if TWO_LABEL_PUBLIC_SUFFIXES.contains(&last_two) {
-        let before_second = &h[..second_dot];
-        match before_second.rfind('.') {
+    if is_two_label_public_suffix(last_two) {
+        match bytes[..second_dot].iter().rposition(|&b| b == b'.') {
             Some(third_dot) => &h[third_dot + 1..],
             None => h,
         }
@@ -92,11 +113,15 @@ pub fn is_same_site(req_host: &str, page_host: &str) -> bool {
 }
 
 #[inline]
-fn ascii_lower_to_buf<'a>(input: &str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
+fn ascii_lower_to_buf<'a>(input: &'a str, buf: &'a mut [u8; 256]) -> Option<&'a str> {
     let trimmed = input.trim().trim_end_matches('.');
     let bytes = trimmed.as_bytes();
     if bytes.len() > buf.len() {
         return None;
+    }
+    // Fast path: if already lowercase ASCII (99%+ of URLs), return slice with zero copy!
+    if !bytes.iter().any(|&b| b.is_ascii_uppercase()) {
+        return Some(trimmed);
     }
     for (dst, &src) in buf[..bytes.len()].iter_mut().zip(bytes.iter()) {
         *dst = src.to_ascii_lowercase();
@@ -105,24 +130,45 @@ fn ascii_lower_to_buf<'a>(input: &str, buf: &'a mut [u8; 256]) -> Option<&'a str
     std::str::from_utf8(&buf[..bytes.len()]).ok()
 }
 
+/// Single-pass slash-anchored matcher for ad path patterns.
+/// All patterns start with '/', so we only inspect positions starting at '/' and dispatch on the
+/// second byte (a, d, p, t) — skipping 95%+ of bytes in a single branchless scan.
 #[inline]
-fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool {
-    let n_len = needle_lower.len();
-    if n_len == 0 {
-        return true;
-    }
-    if haystack.len() < n_len {
+fn matches_strict_path_fast(path: &[u8]) -> bool {
+    let len = path.len();
+    if len < 8 {
         return false;
     }
-    let first_lo = needle_lower[0];
-    let first_hi = first_lo.to_ascii_uppercase();
-    let limit = haystack.len() - n_len;
-    let mut i = 0;
-    while i <= limit {
-        let b = haystack[i];
-        if b == first_lo || b == first_hi {
-            if haystack[i..i + n_len].eq_ignore_ascii_case(needle_lower) {
-                return true;
+    let mut i = 0usize;
+    while i + 8 <= len {
+        if path[i] == b'/' {
+            let next = path[i + 1] | 0x20; // fast ASCII lowercase for alpha
+            let rem = &path[i..];
+            match next {
+                b'p' => {
+                    if (rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"/pagead/"))
+                        || (rem.len() >= 9 && rem[..9].eq_ignore_ascii_case(b"/popunder"))
+                        || (rem.len() >= 10 && rem[..10].eq_ignore_ascii_case(b"/prebid.js"))
+                    {
+                        return true;
+                    }
+                }
+                b'a' => {
+                    if (rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"/ads/js/"))
+                        || (rem.len() >= 10 && rem[..10].eq_ignore_ascii_case(b"/adserver/"))
+                        || (rem.len() >= 9 && rem[..9].eq_ignore_ascii_case(b"/adsense/"))
+                        || (rem.len() >= 18
+                            && rem[..18].eq_ignore_ascii_case(b"/adservice.google."))
+                    {
+                        return true;
+                    }
+                }
+                b'd' => {
+                    if rem.len() >= 13 && rem[..13].eq_ignore_ascii_case(b"/doubleclick/") {
+                        return true;
+                    }
+                }
+                _ => {}
             }
         }
         i += 1;
@@ -130,9 +176,85 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> bool
     false
 }
 
+#[inline]
+fn matches_third_party_path_fast(path: &[u8]) -> bool {
+    let len = path.len();
+    if len < 8 {
+        return false;
+    }
+    let mut i = 0usize;
+    while i + 8 <= len {
+        if path[i] == b'/' {
+            let next = path[i + 1] | 0x20;
+            let rem = &path[i..];
+            match next {
+                b'p' => {
+                    if (rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"/pagead/"))
+                        || (rem.len() >= 9 && rem[..9].eq_ignore_ascii_case(b"/popunder"))
+                        || (rem.len() >= 10 && rem[..10].eq_ignore_ascii_case(b"/prebid.js"))
+                        || (rem.len() >= 10 && rem[..10].eq_ignore_ascii_case(b"/pixel.gif"))
+                    {
+                        return true;
+                    }
+                }
+                b'a' => {
+                    if (rem.len() >= 8 && rem[..8].eq_ignore_ascii_case(b"/ads/js/"))
+                        || (rem.len() >= 10 && rem[..10].eq_ignore_ascii_case(b"/adserver/"))
+                        || (rem.len() >= 9 && rem[..9].eq_ignore_ascii_case(b"/adsense/"))
+                        || (rem.len() >= 18
+                            && rem[..18].eq_ignore_ascii_case(b"/adservice.google."))
+                    {
+                        return true;
+                    }
+                }
+                b'd' => {
+                    if rem.len() >= 13 && rem[..13].eq_ignore_ascii_case(b"/doubleclick/") {
+                        return true;
+                    }
+                }
+                b't' => {
+                    if rem.len() >= 12 && rem[..12].eq_ignore_ascii_case(b"/tracking.js") {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn extract_path_bytes(url: &str) -> &[u8] {
+    let b = url.as_bytes();
+    // Skip scheme "http://" or "https://" strictly
+    let start = if b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://") {
+        7
+    } else if b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://") {
+        8
+    } else if let Some(pos) = url.find("://") {
+        pos + 3
+    } else {
+        0
+    };
+    let Some(slash_rel) = b[start..].iter().position(|&c| c == b'/') else {
+        return b"";
+    };
+    let path_start = start + slash_rel;
+    let rest = &b[path_start..];
+    let path_end = rest
+        .iter()
+        .position(|&c| c == b'?' || c == b'#')
+        .unwrap_or(rest.len());
+    &rest[..path_end]
+}
+
 /// High-speed, lock-free, zero-allocation domain & URL pattern ad/tracker blocker.
 pub struct AdBlocker {
-    builtin_sorted: Box<[(u64, &'static str)]>,
+    /// Open-addressing power-of-2 hash table for O(1) builtin domain lookup.
+    builtin_table: Box<[(u64, &'static str)]>,
+    builtin_mask: usize,
     custom_domains: HashSet<String>,
     whitelist_hosts: HashSet<String>,
     bloom: Box<[u64; BLOOM_WORDS]>,
@@ -317,24 +439,6 @@ const BUILTIN_AD_DOMAINS: &[&str] = &[
     "ad-brix.com",
 ];
 
-/// Path patterns safe to match even on first-party / same-site hosts.
-const STRICT_AD_PATH_PATTERNS: &[&[u8]] = &[
-    b"/pagead/",
-    b"/ads/js/",
-    b"/adserver/",
-    b"/adservice.google.",
-    b"/adsense/",
-    b"/doubleclick/",
-    b"/popunder",
-    b"/prebid.js",
-];
-
-/// Slightly broader path patterns applied only to third-party requests.
-const THIRD_PARTY_AD_PATH_PATTERNS: &[&[u8]] = &[
-    b"/pixel.gif",
-    b"/tracking.js",
-];
-
 fn insert_bloom(bloom: &mut [u64; BLOOM_WORDS], domain_lower: &str) {
     let h1 = hash64_fnv1a(domain_lower.as_bytes());
     let h2 = hash64_secondary(h1);
@@ -360,11 +464,18 @@ impl AdBlocker {
         whitelist_hosts: Vec<String>,
         blocked_count: Arc<AtomicU64>,
     ) -> Self {
-        let mut builtin_vec: Vec<(u64, &'static str)> = BUILTIN_AD_DOMAINS
-            .iter()
-            .map(|&d| (hash64_fnv1a(d.as_bytes()), d))
-            .collect();
-        builtin_vec.sort_unstable_by_key(|&(h, d)| (h, d));
+        // Build O(1) open-addressing hash table (load factor < 0.35 -> 512 slots for ~170 domains)
+        let cap = (BUILTIN_AD_DOMAINS.len() * 3).next_power_of_two().max(512);
+        let mask = cap - 1;
+        let mut table = vec![(0u64, ""); cap];
+        for &d in BUILTIN_AD_DOMAINS {
+            let h = hash64_fnv1a(d.as_bytes()) | 1; // ensure non-zero sentinel
+            let mut idx = (h as usize) & mask;
+            while table[idx].0 != 0 {
+                idx = (idx + 1) & mask;
+            }
+            table[idx] = (h, d);
+        }
 
         let custom_set: HashSet<String> = custom_domains
             .into_iter()
@@ -386,7 +497,8 @@ impl AdBlocker {
         }
 
         Self {
-            builtin_sorted: builtin_vec.into_boxed_slice(),
+            builtin_table: table.into_boxed_slice(),
+            builtin_mask: mask,
             custom_domains: custom_set,
             whitelist_hosts: whitelist_set,
             bloom,
@@ -440,7 +552,8 @@ impl AdBlocker {
     }
 
     /// Returns true if `request_url` should be blocked when loaded from `page_host`.
-    /// Zero heap allocation on the hot path for hosts <= 256 bytes.
+    /// Zero heap allocation and zero stack-buffer copy on the common lowercase ASCII hot path.
+    #[inline]
     pub fn should_block(&self, request_url: &str, page_host: &str) -> bool {
         if !self.enabled {
             return false;
@@ -451,7 +564,10 @@ impl AdBlocker {
             Some(s) => s,
             None => return false,
         };
-        if !page_h.is_empty() && self.matches_domain_set_str(page_h, &self.whitelist_hosts) {
+        if !self.whitelist_hosts.is_empty()
+            && !page_h.is_empty()
+            && self.matches_domain_set_str(page_h, &self.whitelist_hosts)
+        {
             return false;
         }
 
@@ -467,12 +583,11 @@ impl AdBlocker {
         // First-party / same-site (eTLD+1 match): only apply strict ad path patterns
         let same_site = is_same_site(req_host, page_h);
         let matched = if same_site {
-            Self::matches_path_patterns(request_url, STRICT_AD_PATH_PATTERNS)
+            matches_strict_path_fast(extract_path_bytes(request_url))
         } else {
             self.matches_builtin(req_host)
                 || self.matches_domain_set_str(req_host, &self.custom_domains)
-                || Self::matches_path_patterns(request_url, STRICT_AD_PATH_PATTERNS)
-                || Self::matches_path_patterns(request_url, THIRD_PARTY_AD_PATH_PATTERNS)
+                || matches_third_party_path_fast(extract_path_bytes(request_url))
         };
 
         if matched {
@@ -484,22 +599,22 @@ impl AdBlocker {
     #[inline]
     fn matches_builtin(&self, host_lower: &str) -> bool {
         let mut cur = host_lower;
+        let mask = self.builtin_mask;
         loop {
-            let h = hash64_fnv1a(cur.as_bytes());
-            if let Ok(mut idx) = self.builtin_sorted.binary_search_by_key(&h, |&(entry_h, _)| entry_h) {
-                // Scan left/right in the unlikely event of a 64-bit hash collision
-                while idx > 0 && self.builtin_sorted[idx - 1].0 == h {
-                    idx -= 1;
+            let h = hash64_fnv1a(cur.as_bytes()) | 1;
+            let mut idx = (h as usize) & mask;
+            loop {
+                let (eh, ed) = self.builtin_table[idx];
+                if eh == 0 {
+                    break;
                 }
-                while idx < self.builtin_sorted.len() && self.builtin_sorted[idx].0 == h {
-                    if self.builtin_sorted[idx].1 == cur {
-                        return true;
-                    }
-                    idx += 1;
+                if eh == h && ed == cur {
+                    return true;
                 }
+                idx = (idx + 1) & mask;
             }
             match cur.find('.') {
-                Some(idx) => cur = &cur[idx + 1..],
+                Some(dot) => cur = &cur[dot + 1..],
                 None => return false,
             }
         }
@@ -520,20 +635,6 @@ impl AdBlocker {
                 None => return false,
             }
         }
-    }
-
-    #[inline]
-    fn matches_path_patterns(url: &str, patterns: &[&[u8]]) -> bool {
-        // Match only against the URL path (before '?' or '#') to avoid false positives in query strings
-        let after_scheme = url.find("://").map(|i| &url[i + 3..]).unwrap_or(url);
-        let path_start = after_scheme.find('/').map(|i| &after_scheme[i..]).unwrap_or("");
-        let path_end = path_start
-            .find(|c| c == '?' || c == '#')
-            .unwrap_or(path_start.len());
-        let path_bytes = path_start[..path_end].as_bytes();
-        patterns
-            .iter()
-            .any(|p| contains_ascii_case_insensitive(path_bytes, p))
     }
 }
 
@@ -591,7 +692,7 @@ mod tests {
         let blocker = AdBlocker::new(true, vec![], vec![]);
         let url = "https://cdn.static.example.co.jp/assets/app.bundle.js?v=12345";
         let page = "www.example.co.jp";
-        let iters = 100_000usize;
+        let iters = 200_000usize;
         let start = std::time::Instant::now();
         let mut hits = 0usize;
         for _ in 0..iters {
