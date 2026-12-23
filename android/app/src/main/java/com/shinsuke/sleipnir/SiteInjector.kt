@@ -276,21 +276,64 @@ object SiteInjector {
   var isPixiv = host === 'pixiv.net' || host.endsWith('.pixiv.net');
   var isX = host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com');
 
-  function findXArticle(tweetId) {
-    var safeId = /^\d+$/.test(tweetId || '') ? tweetId : '';
-    var cached = window.__sleipnirActiveXArticle;
-    if (cached && document.contains(cached)) {
-      if (!safeId) return cached;
-      if (cached.querySelector('a[href*="/status/' + safeId + '"]')) return cached;
-    }
-    if (safeId) {
-      var links = document.querySelectorAll('article[data-testid="tweet"] a[href*="/status/' + safeId + '"]');
-      for (var i = 0; i < links.length; i++) {
-        var art = links[i].closest('article[data-testid="tweet"]');
-        if (art) return art;
+  function extractMediaId(url) {
+    if (!url || typeof url !== 'string') return '';
+    var m = url.match(/pbs\.twimg\.com\/media\/([A-Za-z0-9_-]+)/);
+    return (m && m[1]) ? m[1] : '';
+  }
+
+  function hasLikeControl(el) {
+    return !!(el && el.querySelector && el.querySelector('[data-testid="like"],[data-testid="unlike"]'));
+  }
+
+  function findTweetContainerFromEl(el) {
+    if (!el || !el.closest) return null;
+    var candidates = [
+      el.closest('article[data-testid="tweet"]'),
+      el.closest('article'),
+      el.closest('[data-testid="cellInnerDiv"]')
+    ];
+    for (var i = 0; i < candidates.length; i++) {
+      if (candidates[i] && hasLikeControl(candidates[i])) {
+        return candidates[i];
       }
     }
-    return (cached && document.contains(cached)) ? cached : null;
+    var cur = el.parentElement;
+    for (var depth = 0; depth < 18 && cur; depth++) {
+      if (cur.querySelectorAll) {
+        var likes = cur.querySelectorAll('[data-testid="like"],[data-testid="unlike"]');
+        if (likes.length === 1) return cur;
+        if (likes.length > 1) break;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  function findXArticle(tweetId, mediaId) {
+    var safeId = /^\d+$/.test(tweetId || '') ? tweetId : '';
+    var safeMediaId = /^[A-Za-z0-9_-]+$/.test(mediaId || '') ? mediaId : '';
+    var cached = window.__sleipnirActiveXArticle;
+    if (cached && document.contains(cached) && hasLikeControl(cached)) {
+      if (!safeId || cached.querySelector('a[href*="/status/' + safeId + '"]')) {
+        return cached;
+      }
+    }
+    if (safeId) {
+      var links = document.querySelectorAll('a[href*="/status/' + safeId + '"]');
+      for (var i = 0; i < links.length; i++) {
+        var cont = findTweetContainerFromEl(links[i]);
+        if (cont) return cont;
+      }
+    }
+    if (safeMediaId) {
+      var imgs = document.querySelectorAll('img[src*="/media/' + safeMediaId + '"]');
+      for (var j = 0; j < imgs.length; j++) {
+        var imgCont = findTweetContainerFromEl(imgs[j]);
+        if (imgCont) return imgCont;
+      }
+    }
+    return null;
   }
 
   window.__sleipnirEngageX = function(tweetId) {
@@ -302,7 +345,8 @@ object SiteInjector {
     };
 
     var targetId = tweetId || window.__sleipnirActiveXTweetId || '';
-    var art = findXArticle(targetId);
+    var targetMediaId = window.__sleipnirActiveXMediaId || '';
+    var art = findXArticle(targetId, targetMediaId);
     if (!art) {
       finishX('保存しました（対象ポストが見つかりません）');
       return;
@@ -332,7 +376,7 @@ object SiteInjector {
     }
 
     setTimeout(function() {
-      var freshArt = findXArticle(targetId);
+      var freshArt = findXArticle(targetId, targetMediaId);
       if (!freshArt) {
         finishX(liked ? '保存 + ♥しました（🔁対象見失い）' : '保存しました（🔁対象見失い）');
         return;
@@ -548,28 +592,38 @@ object SiteInjector {
     }
   }
 
-  function extractTweetId(article) {
-    if (!article) return '';
+  function extractTweetId(article, img) {
     try {
-      var timeEl = article.querySelector('a[href*="/status/"] time');
-      if (timeEl) {
-        var tLink = timeEl.closest('a[href*="/status/"]');
-        if (tLink) {
-          var tm = (tLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
-          if (tm && tm[1]) return tm[1];
+      if (img && img.closest) {
+        var imgLink = img.closest('a[href*="/status/"]');
+        if (imgLink) {
+          var im = (imgLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
+          if (im && im[1]) return im[1];
         }
       }
-      var photoLink = article.querySelector('a[href*="/photo/"]');
-      if (photoLink) {
-        var pm = (photoLink.getAttribute('href') || '').match(/\/status\/(\d+)\/photo\//);
-        if (pm && pm[1]) return pm[1];
+      if (article) {
+        var timeEl = article.querySelector('a[href*="/status/"] time');
+        if (timeEl) {
+          var tLink = timeEl.closest('a[href*="/status/"]');
+          if (tLink) {
+            var tm = (tLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
+            if (tm && tm[1]) return tm[1];
+          }
+        }
+        var photoLink = article.querySelector('a[href*="/photo/"]');
+        if (photoLink) {
+          var pm = (photoLink.getAttribute('href') || '').match(/\/status\/(\d+)\/photo\//);
+          if (pm && pm[1]) return pm[1];
+        }
       }
       var pathMatch = location.pathname.match(/\/status\/(\d+)/);
       if (pathMatch && pathMatch[1]) return pathMatch[1];
-      var link = article.querySelector('a[href*="/status/"]');
-      if (link) {
-        var m = (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
-        if (m && m[1]) return m[1];
+      if (article) {
+        var link = article.querySelector('a[href*="/status/"]');
+        if (link) {
+          var m = (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
+          if (m && m[1]) return m[1];
+        }
       }
     } catch (e) {}
     return '';
@@ -581,7 +635,7 @@ object SiteInjector {
     if (img.naturalWidth > 0 && img.naturalWidth < 180 && img.naturalHeight < 180) return false;
     if (!window.__sleipnirPort) return false;
 
-    var article = img.closest('article[data-testid="tweet"]');
+    var article = findTweetContainerFromEl(img);
     var imgs = article ? Array.prototype.slice.call(article.querySelectorAll('img[src*="pbs.twimg.com/media/"]')) : [img];
     var pages = [];
     var seen = {};
@@ -605,9 +659,10 @@ object SiteInjector {
     }
     if (pages.length === 0 || !matchedClicked) return false;
 
-    var tweetId = extractTweetId(article);
+    var tweetId = extractTweetId(article, img);
     window.__sleipnirActiveXArticle = article || null;
     window.__sleipnirActiveXTweetId = tweetId;
+    window.__sleipnirActiveXMediaId = extractMediaId(src);
 
     e.preventDefault();
     e.stopPropagation();
