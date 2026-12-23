@@ -32,6 +32,7 @@ import kotlin.math.abs
 class NativeImageViewerOverlay(
     context: Context,
     private val onSaveImage: (url: String, referer: String?) -> Unit,
+    private val onSaveAndEngage: (url: String, referer: String?, site: ViewerSite, itemId: String?, sourceTabId: Long) -> Unit,
     private val onClosed: () -> Unit,
 ) : FrameLayout(context) {
 
@@ -42,6 +43,9 @@ class NativeImageViewerOverlay(
     private var pages: List<ViewerPage> = emptyList()
     private var currentIndex: Int = 0
     private var currentArtworkId: String? = null
+    private var currentSite: ViewerSite = ViewerSite.NONE
+    private var sourceTabId: Long = -1L
+    private var lastEngageClickMs: Long = 0L
     private var pageReferer: String? = null
     private var preferOriginal: Boolean = false
     private var uiVisible: Boolean = true
@@ -59,6 +63,7 @@ class NativeImageViewerOverlay(
     private val pageCounterTv: TextView
     private val bottomBar: LinearLayout
     private val qualityBtn: TextView
+    private val saveEngageBtn: TextView
 
     val isOpen: Boolean
         get() = visibility == View.VISIBLE || pendingReveal
@@ -139,8 +144,23 @@ class NativeImageViewerOverlay(
                 onSaveImage(p.origUrl, pageReferer)
             }
         }
+        saveEngageBtn = TextView(context).apply {
+            text = "保存+♥"
+            textSize = 14f
+            setTextColor(Color.parseColor("#FF80AB"))
+            visibility = View.GONE
+            setPadding((18 * density).toInt(), (8 * density).toInt(), (18 * density).toInt(), (8 * density).toInt())
+            setOnClickListener {
+                val now = android.os.SystemClock.uptimeMillis()
+                if (now - lastEngageClickMs < 1000L) return@setOnClickListener
+                val p = pages.getOrNull(currentIndex) ?: return@setOnClickListener
+                lastEngageClickMs = now
+                onSaveAndEngage(p.origUrl, pageReferer, currentSite, currentArtworkId, sourceTabId)
+            }
+        }
         bottomBar.addView(qualityBtn)
         bottomBar.addView(saveBtn)
+        bottomBar.addView(saveEngageBtn)
         addView(
             bottomBar,
             LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
@@ -166,13 +186,36 @@ class NativeImageViewerOverlay(
         }
     }
 
-    fun open(newPages: List<ViewerPage>, startIndex: Int, referer: String?, artworkId: String? = null) {
+    fun open(
+        newPages: List<ViewerPage>,
+        startIndex: Int,
+        referer: String?,
+        artworkId: String? = null,
+        site: ViewerSite = ViewerSite.NONE,
+        sourceTabId: Long = -1L,
+    ) {
         if (newPages.isEmpty()) return
         removeCallbacks(revealTimeoutRunnable)
         pages = newPages
         currentIndex = startIndex.coerceIn(0, newPages.lastIndex)
         currentArtworkId = artworkId
+        currentSite = site
+        this.sourceTabId = sourceTabId
+        lastEngageClickMs = 0L
         pageReferer = referer
+        when (site) {
+            ViewerSite.X -> {
+                saveEngageBtn.text = "保存+♥🔁"
+                saveEngageBtn.visibility = View.VISIBLE
+            }
+            ViewerSite.PIXIV -> {
+                saveEngageBtn.text = "保存+♥"
+                saveEngageBtn.visibility = View.VISIBLE
+            }
+            ViewerSite.NONE -> {
+                saveEngageBtn.visibility = View.GONE
+            }
+        }
         bgAlpha = 255
         setBackgroundColor(Color.BLACK)
         uiVisible = true
@@ -216,7 +259,12 @@ class NativeImageViewerOverlay(
         removeCallbacks(revealTimeoutRunnable)
         pendingReveal = false
         visibility = View.GONE
+        pages = emptyList()
+        pageReferer = null
         currentArtworkId = null
+        currentSite = ViewerSite.NONE
+        sourceTabId = -1L
+        lastEngageClickMs = 0L
         canvasView.resetTransform()
         decoder.clearAll()
         onClosed()

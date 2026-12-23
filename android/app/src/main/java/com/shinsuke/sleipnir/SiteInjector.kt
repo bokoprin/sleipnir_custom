@@ -7,6 +7,12 @@ import android.webkit.WebView
 import org.json.JSONArray
 import org.json.JSONObject
 
+enum class ViewerSite {
+    NONE,
+    X,
+    PIXIV,
+}
+
 /**
  * Callback interface from injected Pixiv / X WebMessagePort into MainActivity / NativeImageViewerOverlay.
  */
@@ -16,6 +22,7 @@ interface ViewerBridgeCallbacks {
         startIndex: Int,
         pageReferer: String?,
         artworkId: String?,
+        site: ViewerSite,
     )
     fun onUpdateViewerPages(
         pages: List<ViewerPage>,
@@ -23,6 +30,7 @@ interface ViewerBridgeCallbacks {
         selectedIndex: Int?,
     )
     fun onPrefetchUrls(urls: Array<String>)
+    fun onEngageResult(message: String)
 }
 
 /**
@@ -49,7 +57,8 @@ object ViewerMessageHandler {
                     val idx = env.optInt("index", 0).coerceIn(0, pages.size - 1)
                     val artworkId = env.optString("artworkId", "").takeIf { it.isNotBlank() && it.length <= 32 }
                     val ref = safeSiteReferer(fallbackPageUrl)
-                    callbacks.onOpenViewer(pages, idx, ref, artworkId)
+                    val site = resolveViewerSite(env.optString("site", ""), fallbackPageUrl)
+                    callbacks.onOpenViewer(pages, idx, ref, artworkId, site)
                 }
                 "updatePages" -> {
                     val pages = parseValidatedPages(env.optJSONArray("pages"))
@@ -76,8 +85,32 @@ object ViewerMessageHandler {
                         callbacks.onPrefetchUrls(list.toTypedArray())
                     }
                 }
+                "engageResult" -> {
+                    val msg = env.optString("message", "").trim()
+                    if (msg.isNotEmpty() && msg.length <= 120) {
+                        callbacks.onEngageResult(msg)
+                    }
+                }
             }
         } catch (_: Exception) {
+        }
+    }
+
+    private fun resolveViewerSite(siteHint: String, pageUrl: String?): ViewerSite {
+        when (siteHint.lowercase()) {
+            "x" -> return ViewerSite.X
+            "pixiv" -> return ViewerSite.PIXIV
+        }
+        if (pageUrl.isNullOrBlank()) return ViewerSite.NONE
+        val host = try {
+            Uri.parse(pageUrl).host?.lowercase()?.trimEnd('.') ?: return ViewerSite.NONE
+        } catch (_: Exception) {
+            return ViewerSite.NONE
+        }
+        return when {
+            host == "pixiv.net" || host.endsWith(".pixiv.net") -> ViewerSite.PIXIV
+            host == "x.com" || host.endsWith(".x.com") || host == "twitter.com" || host.endsWith(".twitter.com") -> ViewerSite.X
+            else -> ViewerSite.NONE
         }
     }
 
@@ -118,6 +151,7 @@ object ViewerMessageHandler {
  * Lightweight CSS + capture-phase image tap hook injector for Pixiv and X (Twitter).
  * Uses `WebView.createWebMessageChannel()` + `postWebMessage()` scoped strictly to the main frame
  * and exact HTTPS origin (zero `addJavascriptInterface` exposure to third-party sites/iframes).
+ * Supports bidirectional commands (X like+repost, Pixiv bookmark) triggered from NativeImageViewerOverlay.
  * Preserves native `<video>` and Pixiv ugoira `<canvas>` playback untouched.
  */
 object SiteInjector {
@@ -153,6 +187,7 @@ object SiteInjector {
         webView: WebView?,
         url: String?,
         isIncognito: Boolean,
+        isStillActive: (WebMessagePort) -> Boolean = { true },
         onMessage: (String) -> Unit,
     ): WebMessagePort? {
         if (isIncognito) return null
@@ -174,6 +209,13 @@ object SiteInjector {
         })
 
         wv.evaluateJavascript(INJECT_SCRIPT) {
+            if (!isStillActive(nativePort)) {
+                try {
+                    jsPort.close()
+                } catch (_: Throwable) {
+                }
+                return@evaluateJavascript
+            }
             try {
                 wv.postWebMessage(WebMessage(PORT_HANDSHAKE_TYPE, arrayOf(jsPort)), origin)
             } catch (_: Throwable) {
@@ -188,26 +230,6 @@ object SiteInjector {
 
     private const val INJECT_SCRIPT = """
 (function() {
-  if (!window.__sleipnirMsgBound) {
-    window.__sleipnirMsgBound = true;
-    window.addEventListener('message', function(e) {
-      if (e && e.data === 'sleipnir-viewer-init' && e.ports && e.ports[0]) {
-        if (window.__sleipnirPort && typeof window.__sleipnirPort.close === 'function') {
-          try { window.__sleipnirPort.close(); } catch (err) {}
-        }
-        window.__sleipnirPort = e.ports[0];
-      }
-    });
-  }
-
-  if (window.__sleipnirInjected) return;
-  window.__sleipnirInjected = true;
-  window.__sleipnirPixivReqSeq = 0;
-
-  var host = (location.hostname || '').toLowerCase();
-  var isPixiv = host === 'pixiv.net' || host.endsWith('.pixiv.net');
-  var isX = host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com');
-
   function sendBridge(obj) {
     var p = window.__sleipnirPort;
     if (!p || typeof p.postMessage !== 'function') return false;
@@ -218,6 +240,276 @@ object SiteInjector {
       return false;
     }
   }
+
+  function bindPort(port) {
+    if (window.__sleipnirPort && typeof window.__sleipnirPort.close === 'function') {
+      try { window.__sleipnirPort.close(); } catch (err) {}
+    }
+    window.__sleipnirPort = port;
+    port.onmessage = function(ev) {
+      if (!ev || !ev.data) return;
+      try {
+        var cmd = JSON.parse(ev.data);
+        if (cmd && cmd.type === 'engage') {
+          if (cmd.site === 'x' && typeof window.__sleipnirEngageX === 'function') {
+            window.__sleipnirEngageX(cmd.itemId || '');
+          } else if (cmd.site === 'pixiv' && typeof window.__sleipnirEngagePixiv === 'function') {
+            window.__sleipnirEngagePixiv(cmd.itemId || '');
+          }
+        }
+      } catch (err) {}
+    };
+  }
+
+  if (!window.__sleipnirMsgBound) {
+    window.__sleipnirMsgBound = true;
+    window.addEventListener('message', function(e) {
+      // Only accept WebMessageChannel handshake from native Android postWebMessage (source === null).
+      if (!e || e.source !== null) return;
+      if (e.data === 'sleipnir-viewer-init' && e.ports && e.ports[0]) {
+        bindPort(e.ports[0]);
+      }
+    });
+  }
+
+  var host = (location.hostname || '').toLowerCase();
+  var isPixiv = host === 'pixiv.net' || host.endsWith('.pixiv.net');
+  var isX = host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com');
+
+  function findXArticle(tweetId) {
+    var safeId = /^\d+$/.test(tweetId || '') ? tweetId : '';
+    var cached = window.__sleipnirActiveXArticle;
+    if (cached && document.contains(cached)) {
+      if (!safeId) return cached;
+      if (cached.querySelector('a[href*="/status/' + safeId + '"]')) return cached;
+    }
+    if (safeId) {
+      var links = document.querySelectorAll('article[data-testid="tweet"] a[href*="/status/' + safeId + '"]');
+      for (var i = 0; i < links.length; i++) {
+        var art = links[i].closest('article[data-testid="tweet"]');
+        if (art) return art;
+      }
+    }
+    return (cached && document.contains(cached)) ? cached : null;
+  }
+
+  window.__sleipnirEngageX = function(tweetId) {
+    if (window.__sleipnirEngagingX) return;
+    window.__sleipnirEngagingX = true;
+    var finishX = function(msg) {
+      window.__sleipnirEngagingX = false;
+      sendBridge({ type: 'engageResult', message: msg });
+    };
+
+    var targetId = tweetId || window.__sleipnirActiveXTweetId || '';
+    var art = findXArticle(targetId);
+    if (!art) {
+      finishX('保存しました（対象ポストが見つかりません）');
+      return;
+    }
+
+    var liked = false;
+    var alreadyLiked = false;
+    var likeBtn = art.querySelector('[data-testid="like"]');
+    var unlikeBtn = art.querySelector('[data-testid="unlike"]');
+    if (unlikeBtn) {
+      alreadyLiked = true;
+    } else if (likeBtn && !likeBtn.disabled && likeBtn.getAttribute('aria-disabled') !== 'true') {
+      likeBtn.click();
+      liked = true;
+    }
+
+    var rtBtn = art.querySelector('[data-testid="retweet"]');
+    var unrtBtn = art.querySelector('[data-testid="unretweet"]');
+    if (unrtBtn) {
+      finishX(liked ? '保存 + ♥しました（🔁済み）' : (alreadyLiked ? '保存しました（♥・🔁済み）' : '保存しました（🔁済み）'));
+      return;
+    }
+
+    if (!rtBtn || rtBtn.disabled || rtBtn.getAttribute('aria-disabled') === 'true') {
+      finishX(liked ? '保存 + ♥しました（リポスト不可）' : (alreadyLiked ? '保存しました（♥済み・リポスト不可）' : '保存しました'));
+      return;
+    }
+
+    setTimeout(function() {
+      var freshArt = findXArticle(targetId);
+      if (!freshArt) {
+        finishX(liked ? '保存 + ♥しました（🔁対象見失い）' : '保存しました（🔁対象見失い）');
+        return;
+      }
+      if (freshArt.querySelector('[data-testid="unretweet"]')) {
+        finishX(liked ? '保存 + ♥しました（🔁済み）' : (alreadyLiked ? '保存しました（♥・🔁済み）' : '保存しました（🔁済み）'));
+        return;
+      }
+      var freshRtBtn = freshArt.querySelector('[data-testid="retweet"]');
+      if (!freshRtBtn || !document.contains(freshRtBtn) || freshRtBtn.disabled || freshRtBtn.getAttribute('aria-disabled') === 'true') {
+        finishX(liked ? '保存 + ♥しました（リポスト不可）' : (alreadyLiked ? '保存しました（♥済み・リポスト不可）' : '保存しました'));
+        return;
+      }
+      try {
+        freshRtBtn.click();
+      } catch (e) {
+        finishX(liked ? '保存 + ♥しました' : '保存しました');
+        return;
+      }
+      var tries = 0;
+      var poll = setInterval(function() {
+        tries++;
+        var confirmBtn = document.querySelector('[data-testid="retweetConfirm"]');
+        if (confirmBtn) {
+          clearInterval(poll);
+          try { confirmBtn.click(); } catch (e) {}
+          finishX(liked ? '保存 + ♥・🔁しました' : (alreadyLiked ? '保存 + 🔁しました（♥済み）' : '保存 + 🔁しました'));
+        } else if (tries >= 15) {
+          clearInterval(poll);
+          finishX(liked ? '保存 + ♥しました（🔁確認タイムアウト）' : '保存しました（🔁確認タイムアウト）');
+        }
+      }, 60);
+    }, 180);
+  };
+
+  function isPixivLoggedInDom() {
+    try {
+      var mg = document.getElementById('meta-global-data');
+      if (mg) {
+        var parsed = JSON.parse(mg.getAttribute('content') || '{}');
+        if (parsed && parsed.userData !== null && parsed.userData !== undefined) return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  function extractPixivCsrfToken() {
+    try {
+      if (window.pixiv && window.pixiv.context && window.pixiv.context.token) {
+        return window.pixiv.context.token;
+      }
+    } catch (e) {}
+    try {
+      var mg = document.getElementById('meta-global-data');
+      if (mg) {
+        var parsed = JSON.parse(mg.getAttribute('content') || '{}');
+        if (parsed && parsed.token) return parsed.token;
+      }
+    } catch (e) {}
+    try {
+      var nodes = document.querySelectorAll('meta[content*="token"],script');
+      for (var i = 0; i < nodes.length; i++) {
+        var txt = nodes[i].tagName === 'META' ? (nodes[i].getAttribute('content') || '') : (nodes[i].textContent || '');
+        if (txt.indexOf('token') < 0) continue;
+        var m = txt.match(/\\?"token\\?"\s*:\s*\\?"([a-f0-9]{32})\\?"/i);
+        if (m && m[1]) return m[1];
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function clickPixivBookmarkFallback() {
+    if (!isPixivLoggedInDom()) return 'not_logged_in';
+    var root = document.querySelector('main') || document;
+    var btn = root.querySelector('button.gtm-main-bookmark');
+    if (!btn) return 'not_found';
+    var label = (btn.getAttribute('aria-label') || '') + ' ' + (btn.getAttribute('title') || '');
+    if (btn.getAttribute('aria-pressed') === 'true' || label.indexOf('編集') >= 0 || label.indexOf('解除') >= 0 || label.indexOf('Edit') >= 0) {
+      return 'already';
+    }
+    var paths = btn.querySelectorAll('svg path');
+    for (var i = 0; i < paths.length; i++) {
+      var fill = (window.getComputedStyle(paths[i]).fill || '').toLowerCase();
+      if (fill.indexOf('255, 64, 96') >= 0 || fill === '#ff4060' || fill.indexOf('rgb(255, 64, 96)') >= 0) {
+        return 'already';
+      }
+    }
+    btn.click();
+    return 'clicked';
+  }
+
+  window.__sleipnirEngagePixiv = function(illustId) {
+    if (window.__sleipnirEngagingPixiv) return;
+    window.__sleipnirEngagingPixiv = true;
+    var finishPixiv = function(msg) {
+      window.__sleipnirEngagingPixiv = false;
+      sendBridge({ type: 'engageResult', message: msg });
+    };
+    var runFallback = function() {
+      var fb = clickPixivBookmarkFallback();
+      if (fb === 'clicked') {
+        finishPixiv('保存 + ブックマークしました');
+      } else if (fb === 'already') {
+        finishPixiv('保存しました（ブックマーク済み）');
+      } else if (fb === 'not_logged_in') {
+        finishPixiv('保存しました（Pixiv にログインしてください）');
+      } else {
+        finishPixiv('保存しました（ブックマーク失敗）');
+      }
+    };
+
+    var id = /^\d+$/.test(illustId || '') ? illustId : '';
+    if (!id) {
+      var m = location.pathname.match(/\/artworks\/(\d+)/);
+      if (m) id = m[1];
+    }
+    if (!id) {
+      finishPixiv('保存しました（作品ID不明）');
+      return;
+    }
+
+    var token = extractPixivCsrfToken();
+    // Always check existing bookmark state first so we never overwrite private/tag/comment settings.
+    fetch('/ajax/illust/' + id, { credentials: 'include' })
+      .then(function(r) {
+        if (r.status === 401 || r.status === 403) return { __authError: true };
+        return r.ok ? r.json() : null;
+      })
+      .then(function(info) {
+        if (info && info.__authError) {
+          finishPixiv('保存しました（Pixiv にログインしてください）');
+          return null;
+        }
+        if (info && info.body && info.body.bookmarkData) {
+          finishPixiv('保存しました（ブックマーク済み）');
+          return null;
+        }
+        if (!token) {
+          runFallback();
+          return null;
+        }
+        return fetch('/ajax/illusts/bookmarks/add', {
+          method: 'POST',
+          credentials: 'include',
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'x-csrf-token': token
+          },
+          body: JSON.stringify({
+            illust_id: String(id),
+            restrict: 0,
+            comment: '',
+            tags: []
+          })
+        }).then(function(r) {
+          if (r.status === 401 || r.status === 403) return { __authError: true };
+          return r.ok ? r.json() : null;
+        });
+      })
+      .then(function(data) {
+        if (!data) return;
+        if (data.__authError) {
+          finishPixiv('保存しました（Pixiv にログインしてください）');
+        } else if (data.error === false) {
+          finishPixiv('保存 + ブックマークしました');
+        } else {
+          runFallback();
+        }
+      })
+      .catch(function() {
+        runFallback();
+      });
+  };
+
+  if (window.__sleipnirInjected) return;
+  window.__sleipnirInjected = true;
+  window.__sleipnirPixivReqSeq = 0;
 
   // Lightweight CSS: apply content-visibility ONLY on X tweets.
   // On Pixiv, generic selectors (li[class*="sc-"], section[role="region"]) collapse/overlap
@@ -256,6 +548,33 @@ object SiteInjector {
     }
   }
 
+  function extractTweetId(article) {
+    if (!article) return '';
+    try {
+      var timeEl = article.querySelector('a[href*="/status/"] time');
+      if (timeEl) {
+        var tLink = timeEl.closest('a[href*="/status/"]');
+        if (tLink) {
+          var tm = (tLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
+          if (tm && tm[1]) return tm[1];
+        }
+      }
+      var photoLink = article.querySelector('a[href*="/photo/"]');
+      if (photoLink) {
+        var pm = (photoLink.getAttribute('href') || '').match(/\/status\/(\d+)\/photo\//);
+        if (pm && pm[1]) return pm[1];
+      }
+      var pathMatch = location.pathname.match(/\/status\/(\d+)/);
+      if (pathMatch && pathMatch[1]) return pathMatch[1];
+      var link = article.querySelector('a[href*="/status/"]');
+      if (link) {
+        var m = (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
+        if (m && m[1]) return m[1];
+      }
+    } catch (e) {}
+    return '';
+  }
+
   function handleXClick(img, e) {
     var src = img.currentSrc || img.src || '';
     if (src.indexOf('https://pbs.twimg.com/media/') !== 0) return false;
@@ -286,10 +605,16 @@ object SiteInjector {
     }
     if (pages.length === 0 || !matchedClicked) return false;
 
+    var tweetId = extractTweetId(article);
+    window.__sleipnirActiveXArticle = article || null;
+    window.__sleipnirActiveXTweetId = tweetId;
+
     e.preventDefault();
     e.stopPropagation();
     sendBridge({
       type: 'openViewer',
+      site: 'x',
+      artworkId: tweetId,
       pages: pages,
       index: startIndex
     });
@@ -342,6 +667,7 @@ object SiteInjector {
     // Stage 1: Open immediately using currently displayed preview image (already in Rust L1 RAM)
     sendBridge({
       type: 'openViewer',
+      site: 'pixiv',
       pages: [{ previewUrl: src, highResUrl: src, origUrl: src }],
       index: 0,
       artworkId: illustId

@@ -81,6 +81,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     private var pendingImportReplace: Boolean = false
     private var lastTabBarBottom: Boolean = true
     private var lastAppliedDarkMode: Boolean? = null
+    private var lastRenderedActiveTabId: Long? = null
     private var isEditingUrl: Boolean = false
     private var isPageLoading: Boolean = false
     private var browserFullscreenMode: Boolean = false
@@ -414,6 +415,31 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                 val isIncog = snapshot.activeTab()?.isIncognito ?: false
                 webViewPool.downloadImageUrl(url, ref, isIncog)
             },
+            onSaveAndEngage = { url, ref, site, itemId, sourceTabId ->
+                val activeTab = snapshot.activeTab()
+                val isIncog = activeTab?.isIncognito ?: false
+                webViewPool.downloadImageUrl(url, ref, isIncog)
+                if (!isIncog && activeTab != null && activeTab.id == sourceTabId && site != ViewerSite.NONE) {
+                    val siteStr = when (site) {
+                        ViewerSite.X -> "x"
+                        ViewerSite.PIXIV -> "pixiv"
+                        ViewerSite.NONE -> ""
+                    }
+                    val payload = org.json.JSONObject().apply {
+                        put("type", "engage")
+                        put("site", siteStr)
+                        put("itemId", itemId.orEmpty())
+                    }.toString()
+                    val sent = webViewPool.sendViewerCommand(activeTab.id, payload)
+                    if (!sent) {
+                        Toast.makeText(
+                            this,
+                            "保存しました（連動処理に接続できませんでした）",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    }
+                }
+            },
             onClosed = {
                 if (browserFullscreenMode) {
                     showFullscreenControlsTemporarily()
@@ -571,6 +597,13 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         webViewPool.syncWithTabs(snapshot.tabs.map { it.id }.toSet())
 
         val active = snapshot.activeTab()
+        val activeId = active?.id
+        if (lastRenderedActiveTabId != null && lastRenderedActiveTabId != activeId) {
+            if (::nativeImageViewer.isInitialized && nativeImageViewer.isOpen) {
+                nativeImageViewer.close()
+            }
+        }
+        lastRenderedActiveTabId = activeId
         if (active != null) {
             if (reloadActiveTab) {
                 webViewPool.showTab(active)
@@ -1646,6 +1679,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         startIndex: Int,
         pageReferer: String?,
         artworkId: String?,
+        site: ViewerSite,
     ) {
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1653,7 +1687,8 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             closeQuickMenu()
             uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
             fullscreenControlsBar.visibility = View.GONE
-            nativeImageViewer.open(pages, startIndex, pageReferer, artworkId)
+            val sourceTabId = snapshot.activeTab()?.id ?: -1L
+            nativeImageViewer.open(pages, startIndex, pageReferer, artworkId, site, sourceTabId)
         }
     }
 
@@ -1673,6 +1708,13 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         if (snapshot.activeTab()?.isIncognito == true) return
         val gen = RustBridge.advancePrefetchGen()
         RustBridge.prefetchImagesAsync(urls, gen, highPriority = false)
+    }
+
+    override fun onEngageResult(message: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun handleBackNavigation(): Boolean {

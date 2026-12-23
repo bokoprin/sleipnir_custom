@@ -260,6 +260,7 @@ class TabWebViewPool(
                 val wv = entry.value
                 RustBridge.updateTabScrollAsync(entry.key, wv.scrollY)
                 pendingScrollRestores.remove(entry.key)
+                closeViewerPort(entry.key)
                 iter.remove()
                 destroyWebView(wv)
             }
@@ -591,6 +592,16 @@ class TabWebViewPool(
         }
     }
 
+    fun sendViewerCommand(tabId: Long, payloadJson: String): Boolean {
+        val port = viewerPorts[tabId] ?: return false
+        return try {
+            port.postMessage(android.webkit.WebMessage(payloadJson))
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     fun downloadImageUrl(url: String, referer: String?, incognito: Boolean) {
         val ua = getCurrentWebView()?.settings?.userAgentString
         enqueueDownload(url, ua, null, "image/*", incognito, referer)
@@ -766,7 +777,12 @@ class TabWebViewPool(
                 closeViewerPort(tab.id)
                 if (!tab.isIncognito && view != null) {
                     val pageUrlSnapshot = u
-                    val port = SiteInjector.injectWithChannel(view, u, isIncognito = false) { msg ->
+                    val port = SiteInjector.injectWithChannel(
+                        webView = view,
+                        url = u,
+                        isIncognito = false,
+                        isStillActive = { p -> viewerPorts[tab.id] === p },
+                    ) { msg ->
                         val isActive = pool[tab.id] === getCurrentWebView() && currentTabId == tab.id
                         ViewerMessageHandler.handleMessage(
                             messageJson = msg,
