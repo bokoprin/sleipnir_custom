@@ -629,25 +629,57 @@ object SiteInjector {
     return '';
   }
 
+  function findXMediaContainer(img) {
+    if (!img || !img.closest) return null;
+    var direct = img.closest('article[data-testid="tweet"]')
+      || img.closest('article')
+      || img.closest('[data-testid="cellInnerDiv"]');
+    if (direct) return direct;
+    var cur = img.parentElement;
+    for (var depth = 0; depth < 10 && cur; depth++) {
+      if (cur.querySelectorAll) {
+        var all = cur.querySelectorAll('img');
+        var mediaCount = 0;
+        for (var i = 0; i < all.length; i++) {
+          var u = all[i].currentSrc || all[i].src || '';
+          if (u.indexOf('https://pbs.twimg.com/media/') === 0) mediaCount++;
+        }
+        if (mediaCount >= 2 && mediaCount <= 4) return cur;
+        if (mediaCount > 4) return null;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
   function handleXClick(img, e) {
     var src = img.currentSrc || img.src || '';
     if (src.indexOf('https://pbs.twimg.com/media/') !== 0) return false;
     if (img.naturalWidth > 0 && img.naturalWidth < 180 && img.naturalHeight < 180) return false;
     if (!window.__sleipnirPort) return false;
 
-    var article = findTweetContainerFromEl(img);
-    var imgs = article ? Array.prototype.slice.call(article.querySelectorAll('img[src*="pbs.twimg.com/media/"]')) : [img];
+    var mediaContainer = findXMediaContainer(img);
+    var tweetId = extractTweetId(mediaContainer, img);
+    var rawImgs = mediaContainer ? Array.prototype.slice.call(mediaContainer.querySelectorAll('img')) : [img];
     var pages = [];
     var seen = {};
     var startIndex = 0;
     var matchedClicked = false;
-    for (var i = 0; i < imgs.length && pages.length < 4; i++) {
-      var u = imgs[i].currentSrc || imgs[i].src || '';
-      if (!isTargetImgUrl(u)) continue;
+    for (var i = 0; i < rawImgs.length && pages.length < 4; i++) {
+      var imEl = rawImgs[i];
+      var u = imEl.currentSrc || imEl.src || '';
+      if (u.indexOf('https://pbs.twimg.com/media/') !== 0) continue;
+      if (imEl !== img && tweetId && imEl.closest) {
+        var statusLink = imEl.closest('a[href*="/status/"]');
+        if (statusLink) {
+          var sm = (statusLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
+          if (sm && sm[1] && sm[1] !== tweetId) continue;
+        }
+      }
       var med = toXUrl(u, 'webp', 'medium');
       if (seen[med]) continue;
       seen[med] = true;
-      if (imgs[i] === img || u === src) {
+      if (imEl === img || u === src) {
         startIndex = pages.length;
         matchedClicked = true;
       }
@@ -659,8 +691,8 @@ object SiteInjector {
     }
     if (pages.length === 0 || !matchedClicked) return false;
 
-    var tweetId = extractTweetId(article, img);
-    window.__sleipnirActiveXArticle = article || null;
+    var engageArticle = findTweetContainerFromEl(img) || mediaContainer || null;
+    window.__sleipnirActiveXArticle = engageArticle;
     window.__sleipnirActiveXTweetId = tweetId;
     window.__sleipnirActiveXMediaId = extractMediaId(src);
 

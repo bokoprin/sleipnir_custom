@@ -54,7 +54,7 @@ $SrcApk = Join-Path $AndroidDir "app\build\outputs\apk\release\app-release.apk"
 if (-not (Test-Path $SrcApk)) {
     throw "Expected APK not found at $SrcApk"
 }
-$OutApk = Join-Path $DistDir "SleipnirLite-v1.0.17-arm64-v8a.apk"
+$OutApk = Join-Path $DistDir "SleipnirLite-v1.0.18-arm64-v8a.apk"
 Copy-Item -Force $SrcApk $OutApk
 $SizeKB = [math]::Round((Get-Item $OutApk).Length / 1KB, 1)
 Write-Host "SUCCESS: $OutApk ($SizeKB KB)"
