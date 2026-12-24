@@ -147,6 +147,14 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                 Toast.makeText(this, "安全でないURLスキームは開けません", Toast.LENGTH_SHORT).show()
                 return
             }
+            val fromShortcut = intent.getBooleanExtra(HomeShortcutHelper.EXTRA_FROM_HOME_SHORTCUT, false)
+            if (fromShortcut) {
+                val existing = snapshot.tabs.firstOrNull { !it.isIncognito && it.url == dataUrl }
+                if (existing != null) {
+                    onSelectTab(existing.id)
+                    return
+                }
+            }
             val out = RustBridge.dispatch(
                 "open_tab",
                 mapOf("url" to dataUrl, "background" to false, "incognito" to false),
@@ -1045,6 +1053,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             "ブックマーク (${snapshot.bookmarks.size})",
             "履歴",
             "ページ内検索",
+            "ホーム画面に追加",
             if (active?.desktopMode == true) "モバイル版表示に切替" else "PC版表示に切替",
             "ジェスチャ設定",
             "再読み込み",
@@ -1078,10 +1087,16 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                         )
                     }
                     6 -> openFindBar()
-                    7 -> executeGestureAction("toggle_desktop_mode")
-                    8 -> openGestureConfigScreen()
-                    9 -> webViewPool.getCurrentWebView()?.reload()
-                    10 -> showSettings()
+                    7 -> {
+                        val wv = webViewPool.getCurrentWebView()
+                        val url = wv?.url?.takeIf { UrlSecurity.isHttpOrHttps(it) } ?: active?.url.orEmpty()
+                        val title = wv?.title?.takeIf { it.isNotBlank() } ?: active?.title.orEmpty()
+                        HomeShortcutHelper.showAddToHomeDialog(this, url, title, wv?.favicon)
+                    }
+                    8 -> executeGestureAction("toggle_desktop_mode")
+                    9 -> openGestureConfigScreen()
+                    10 -> webViewPool.getCurrentWebView()?.reload()
+                    11 -> showSettings()
                 }
             }
             .show()
