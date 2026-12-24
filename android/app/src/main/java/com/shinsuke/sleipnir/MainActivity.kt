@@ -19,6 +19,7 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -101,6 +102,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         private const val REQ_IMPORT_BACKUP = 1003
         private const val REQ_WRITE_STORAGE = 1004
         private const val REQ_IMPORT_BOOKMARKS_HTML = 1005
+        private const val PREFS_UI = "sleipnir_ui_prefs"
+        private const val KEY_FS_BAR_TX_DP = "fs_bar_tx_dp"
+        private const val KEY_FS_BAR_TY_DP = "fs_bar_ty_dp"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -383,8 +387,71 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                 ViewGroup.LayoutParams.MATCH_PARENT,
             ),
         )
-        // Official Sleipnir fullscreen bottom-left floating controls (shown on touch, auto-hidden after 3.5s)
-        fullscreenControlsBar = LinearLayout(this).apply {
+        // Official Sleipnir fullscreen floating controls (shown on touch, auto-hidden after 3.5s, draggable & saved)
+        val fsTouchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        fullscreenControlsBar = object : LinearLayout(this) {
+            private var downRawX = 0f
+            private var downRawY = 0f
+            private var startTx = 0f
+            private var startTy = 0f
+            private var dragging = false
+
+            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = ev.rawX
+                        downRawY = ev.rawY
+                        startTx = translationX
+                        startTy = translationY
+                        dragging = false
+                        uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = ev.rawX - downRawX
+                        val dy = ev.rawY - downRawY
+                        if (kotlin.math.hypot(dx.toDouble(), dy.toDouble()) > fsTouchSlop) {
+                            dragging = true
+                            parent?.requestDisallowInterceptTouchEvent(true)
+                            return true
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (!dragging && browserFullscreenMode) {
+                            showFullscreenControlsTemporarily()
+                        }
+                    }
+                }
+                return false
+            }
+
+            override fun onTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_MOVE -> {
+                        if (dragging) {
+                            translationX = startTx + (ev.rawX - downRawX)
+                            translationY = startTy + (ev.rawY - downRawY)
+                            clampFullscreenControlsPosition()
+                            return true
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (dragging) {
+                            clampFullscreenControlsPosition()
+                            getSharedPreferences(PREFS_UI, MODE_PRIVATE).edit()
+                                .putFloat(KEY_FS_BAR_TX_DP, translationX / d)
+                                .putFloat(KEY_FS_BAR_TY_DP, translationY / d)
+                                .apply()
+                            dragging = false
+                        }
+                        if (browserFullscreenMode) {
+                            showFullscreenControlsTemporarily()
+                        }
+                        return true
+                    }
+                }
+                return super.onTouchEvent(ev)
+            }
+        }.apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
@@ -417,6 +484,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                 Gravity.BOTTOM or Gravity.START,
             ),
         )
+        restoreFullscreenControlsPosition()
         nativeImageViewer = NativeImageViewerOverlay(
             context = this,
             onSaveImage = { url, ref ->
@@ -772,9 +840,35 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         }
     }
 
+    private fun clampFullscreenControlsPosition() {
+        val parentW = outerLayout.width
+        val parentH = outerLayout.height
+        val barW = fullscreenControlsBar.width
+        val barH = fullscreenControlsBar.height
+        if (parentW <= 0 || parentH <= 0 || barW <= 0 || barH <= 0) return
+        val lp = fullscreenControlsBar.layoutParams as? FrameLayout.LayoutParams
+        val leftM = lp?.leftMargin ?: cachedNavLeftInset
+        val bottomM = lp?.bottomMargin ?: cachedNavBottomInset
+        val maxTx = (parentW - leftM - cachedNavRightInset - barW).coerceAtLeast(0).toFloat()
+        val minTy = -(parentH - cachedTopInset - bottomM - barH).coerceAtLeast(0).toFloat()
+        fullscreenControlsBar.translationX = fullscreenControlsBar.translationX.coerceIn(0f, maxTx)
+        fullscreenControlsBar.translationY = fullscreenControlsBar.translationY.coerceIn(minTy, 0f)
+    }
+
+    private fun restoreFullscreenControlsPosition() {
+        val d = resources.displayMetrics.density
+        val prefs = getSharedPreferences(PREFS_UI, MODE_PRIVATE)
+        val txDp = prefs.getFloat(KEY_FS_BAR_TX_DP, 0f)
+        val tyDp = prefs.getFloat(KEY_FS_BAR_TY_DP, 0f)
+        fullscreenControlsBar.translationX = txDp * d
+        fullscreenControlsBar.translationY = tyDp * d
+        fullscreenControlsBar.post { clampFullscreenControlsPosition() }
+    }
+
     private fun showFullscreenControlsTemporarily() {
         uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
         fullscreenControlsBar.visibility = View.VISIBLE
+        fullscreenControlsBar.post { clampFullscreenControlsPosition() }
         uiHandler.postDelayed(hideFullscreenControlsRunnable, 3500L)
     }
 
