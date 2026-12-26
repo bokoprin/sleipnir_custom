@@ -1,36 +1,30 @@
 package com.shinsuke.sleipnir
 
-import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Rect
-import android.os.HandlerThread
-import android.os.SystemClock
-import android.view.PixelCopy
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.Message
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.view.PixelCopy
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
-import android.webkit.MimeTypeMap
 import android.webkit.RenderProcessGoneDetail
-import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -42,88 +36,11 @@ import android.widget.FrameLayout
 import android.widget.Toast
 import java.io.ByteArrayInputStream
 
-object UrlSecurity {
-    fun hasControlChars(value: String): Boolean {
-        for (i in value.indices) {
-            val c = value[i]
-            if (c < ' ' || c.code == 0x7F) return true
-        }
-        return false
-    }
-
-    fun sanitizeHeaderValue(value: String?): String? {
-        if (value.isNullOrBlank()) return null
-        val trimmed = value.trim()
-        if (trimmed.isEmpty() || hasControlChars(trimmed)) return null
-        return trimmed
-    }
-
-    fun isSafeWebUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
-        val trimmed = url.trim()
-        if (hasControlChars(trimmed)) return false
-        val lower = trimmed.lowercase()
-        return lower == "about:blank" || lower.startsWith("http://") || lower.startsWith("https://")
-    }
-
-    fun isHttpOrHttps(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
-        val trimmed = url.trim()
-        if (hasControlChars(trimmed)) return false
-        val lower = trimmed.lowercase()
-        return lower.startsWith("http://") || lower.startsWith("https://")
-    }
-
-    /**
-     * Applies strict-origin-when-cross-origin semantics and prevents HTTPS->HTTP downgrade or
-     * userinfo/fragment/query leakage when sending Referer headers.
-     */
-    fun sanitizeReferer(referer: String?, targetUrl: String, incognito: Boolean): String? {
-        val rawRef = sanitizeHeaderValue(referer) ?: return null
-        if (!isHttpOrHttps(rawRef) || !isHttpOrHttps(targetUrl)) return null
-        return try {
-            val refUri = Uri.parse(rawRef)
-            val targetUri = Uri.parse(targetUrl)
-            val refScheme = refUri.scheme?.lowercase() ?: return null
-            val targetScheme = targetUri.scheme?.lowercase() ?: return null
-            if (refScheme != "http" && refScheme != "https") return null
-            // Never downgrade HTTPS referer to HTTP target
-            if (refScheme == "https" && targetScheme == "http") return null
-            val refHost = refUri.host?.lowercase() ?: return null
-            val targetHost = targetUri.host?.lowercase() ?: return null
-            val refPort = effectivePort(refScheme, refUri.port)
-            val targetPort = effectivePort(targetScheme, targetUri.port)
-            val sameOrigin = refScheme == targetScheme && refHost == targetHost && refPort == targetPort
-            val portPart = if ((refScheme == "http" && refPort != 80) || (refScheme == "https" && refPort != 443)) {
-                ":$refPort"
-            } else {
-                ""
-            }
-            val hostFormatted = if (refHost.contains(':')) "[$refHost]" else refHost
-            val originOnly = "$refScheme://$hostFormatted$portPart/"
-            if (!sameOrigin || incognito) {
-                originOnly
-            } else {
-                // Same-origin non-incognito: strip userinfo and fragment
-                val path = refUri.encodedPath.orEmpty().ifEmpty { "/" }
-                val query = refUri.encodedQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
-                "$refScheme://$hostFormatted$portPart$path$query"
-            }
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun effectivePort(scheme: String, port: Int): Int {
-        if (port != -1) return port
-        return if (scheme == "https") 443 else 80
-    }
-}
-
 interface WebViewHostCallbacks {
     fun onPageProgress(tabId: Long, progress: Int)
     fun onPageStarted(tabId: Long, url: String)
     fun onPageFinished(tabId: Long, url: String, title: String)
+    fun onUrlUpdated(tabId: Long, url: String, title: String?)
     fun onTitleReceived(tabId: Long, title: String)
     fun onOpenNewTabRequested(
         url: String,
@@ -183,10 +100,6 @@ class TabWebViewPool(
     companion object {
         private val EMPTY_BYTES = ByteArray(0)
         private val CHROME_VERSION_REGEX = Regex("Chrome/([0-9.]+)")
-        private val FILE_SANITIZE_REGEX = Regex("[\\\\/:*?\"<>|\\u0000-\\u001F\\u007F]")
-        private val KNOWN_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "gif", "webp", "avif", "bmp", "svg")
-        private const val IMAGE_ACCEPT_HEADER =
-            "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
         private var cachedDefaultUa: String? = null
         private var cachedDesktopUa: String? = null
     }
@@ -604,7 +517,36 @@ class TabWebViewPool(
 
     fun downloadImageUrl(url: String, referer: String?, incognito: Boolean) {
         val ua = getCurrentWebView()?.settings?.userAgentString
-        enqueueDownload(url, ua, null, "image/*", incognito, referer)
+        WebDownloadHelper.enqueueDownload(
+            context = context,
+            url = url,
+            userAgent = ua,
+            contentDisposition = null,
+            mimetype = "image/*",
+            incognito = incognito,
+            referer = referer,
+            onRequestStoragePermission = callbacks::onRequestStoragePermission,
+        )
+    }
+
+    fun clearBrowserCache() {
+        thumbnails.clear()
+        lastThumbCaptureMs.clear()
+        val anyWv = pool.values.firstOrNull()
+        if (anyWv != null) {
+            anyWv.clearCache(true)
+        } else {
+            try {
+                val temp = WebView(context)
+                temp.clearCache(true)
+                temp.destroy()
+            } catch (_: Throwable) {
+            }
+        }
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Throwable) {
+        }
     }
 
     private fun destroyCrashedWebView(wv: WebView) {
@@ -664,9 +606,18 @@ class TabWebViewPool(
 
         wv.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
             if (!UrlSecurity.isHttpOrHttps(url)) return@setDownloadListener
-            val ref = resolveReferer(tab.id, wv.url, url)
+            val ref = resolveReferer(tab.id, wv.url, url, tab.isIncognito)
             val ua = userAgent?.takeIf { it.isNotBlank() } ?: wv.settings.userAgentString
-            enqueueDownload(url, ua, contentDisposition, mimetype, tab.isIncognito, ref)
+            WebDownloadHelper.enqueueDownload(
+                context = context,
+                url = url,
+                userAgent = ua,
+                contentDisposition = contentDisposition,
+                mimetype = mimetype,
+                incognito = tab.isIncognito,
+                referer = ref,
+                onRequestStoragePermission = callbacks::onRequestStoragePermission,
+            )
         }
 
         // Sleipnir Hold And Go + Context Menu (handles both SRC_ANCHOR and SRC_IMAGE_ANCHOR)
@@ -693,7 +644,7 @@ class TabWebViewPool(
                 wv.requestFocusNodeHref(msg)
                 return@setOnLongClickListener true
             } else if (type == WebView.HitTestResult.IMAGE_TYPE && !extra.isNullOrBlank() && UrlSecurity.isHttpOrHttps(extra)) {
-                val ref = resolveReferer(tab.id, pageUrl, extra)
+                val ref = resolveReferer(tab.id, pageUrl, extra, tab.isIncognito)
                 showImageContextDialog(extra, tab.isIncognito, ref, ua)
                 return@setOnLongClickListener true
             }
@@ -776,25 +727,7 @@ class TabWebViewPool(
                 callbacks.onPageFinished(tab.id, u, t)
                 closeViewerPort(tab.id)
                 if (!tab.isIncognito && view != null) {
-                    val pageUrlSnapshot = u
-                    val port = SiteInjector.injectWithChannel(
-                        webView = view,
-                        url = u,
-                        isIncognito = false,
-                        isStillActive = { p -> viewerPorts[tab.id] === p },
-                    ) { msg ->
-                        val isActive = pool[tab.id] === getCurrentWebView() && currentTabId == tab.id
-                        ViewerMessageHandler.handleMessage(
-                            messageJson = msg,
-                            isIncognito = tab.isIncognito,
-                            isActiveTab = isActive,
-                            fallbackPageUrl = pageUrlSnapshot,
-                            callbacks = viewerBridgeCallbacks,
-                        )
-                    }
-                    if (port != null) {
-                        viewerPorts[tab.id] = port
-                    }
+                    attachViewerChannel(view, tab, u)
                 }
                 val restore = activeScrollRestoreTarget.remove(tab.id)
                 val curGen = navGenerations[tab.id] ?: 0
@@ -805,6 +738,16 @@ class TabWebViewPool(
                             view.scrollTo(0, targetY)
                         }
                     }
+                }
+            }
+
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                val u = url ?: return
+                currentHost = extractHostSafe(u)
+                callbacks.onUrlUpdated(tab.id, u, view?.title)
+                if (!tab.isIncognito && view != null && SiteInjector.shouldInject(u) && viewerPorts[tab.id] == null) {
+                    attachViewerChannel(view, tab, u)
                 }
             }
 
@@ -987,11 +930,33 @@ class TabWebViewPool(
         }
     }
 
+    private fun attachViewerChannel(view: WebView, tab: TabItem, pageUrlSnapshot: String) {
+        val port = SiteInjector.injectWithChannel(
+            webView = view,
+            url = pageUrlSnapshot,
+            isIncognito = false,
+            isStillActive = { p -> viewerPorts[tab.id] === p },
+        ) { msg ->
+            val isActive = pool[tab.id] === getCurrentWebView() && currentTabId == tab.id
+            val liveUrl = view.url?.takeIf { it.isNotBlank() } ?: pageUrlSnapshot
+            ViewerMessageHandler.handleMessage(
+                messageJson = msg,
+                isIncognito = tab.isIncognito,
+                isActiveTab = isActive,
+                fallbackPageUrl = liveUrl,
+                callbacks = viewerBridgeCallbacks,
+            )
+        }
+        if (port != null) {
+            viewerPorts[tab.id] = port
+        }
+    }
+
     private fun resolveReferer(
         tabId: Long,
         currentPageUrl: String?,
         targetUrl: String,
-        incognito: Boolean = false,
+        incognito: Boolean,
     ): String? {
         val targetHost = if (targetUrl.isNotEmpty()) extractHostSafe(targetUrl) else ""
         val pageHost = if (!currentPageUrl.isNullOrBlank()) extractHostSafe(currentPageUrl) else ""
@@ -1008,128 +973,6 @@ class TabWebViewPool(
             null
         }
         return UrlSecurity.sanitizeReferer(rawRef, targetUrl, incognito)
-    }
-
-    private fun extractImageExtension(url: String): String? {
-        return try {
-            val uri = Uri.parse(url)
-            val path = uri.path
-            if (!path.isNullOrEmpty()) {
-                val dot = path.lastIndexOf('.')
-                if (dot >= 0 && dot < path.length - 1) {
-                    val ext = path.substring(dot + 1).lowercase()
-                    if (ext in KNOWN_IMAGE_EXTS) return ext
-                }
-            }
-            // Fallback for CDN query-parameterized URLs (e.g. X/Twitter ?format=jpg&name=orig)
-            for (param in arrayOf("format", "ext", "fm")) {
-                val q = uri.getQueryParameter(param)?.lowercase() ?: continue
-                if (q in KNOWN_IMAGE_EXTS) return q
-            }
-            null
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun sanitizeDownloadFilename(
-        url: String,
-        contentDisposition: String?,
-        mimetype: String?,
-    ): Pair<String, String?> {
-        val urlExt = extractImageExtension(url)
-        val effectiveMime = when {
-            !mimetype.isNullOrBlank() && !mimetype.endsWith("/*") -> mimetype
-            urlExt != null -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(urlExt) ?: mimetype
-            else -> mimetype
-        }
-        var filename = URLUtil.guessFileName(url, contentDisposition, effectiveMime)
-            .replace(FILE_SANITIZE_REGEX, "_")
-            .replace("..", "_")
-            .trim()
-            .trim('.')
-        if (filename.endsWith(".bin", ignoreCase = true) && urlExt != null) {
-            filename = filename.substring(0, filename.length - 4) + ".$urlExt"
-        }
-        if (filename.isEmpty()) {
-            filename = if (urlExt != null) "download.$urlExt" else "download.bin"
-        }
-        if (filename.length > 120) {
-            val dot = filename.lastIndexOf('.')
-            val ext = if (dot > 0 && filename.length - dot <= 8) filename.substring(dot) else ""
-            var baseLen = (120 - ext.length).coerceAtLeast(16)
-            if (baseLen < filename.length && Character.isHighSurrogate(filename[baseLen - 1])) {
-                baseLen -= 1
-            }
-            filename = filename.substring(0, baseLen) + ext
-        }
-        val concreteMime = effectiveMime?.takeIf { it.isNotBlank() && !it.endsWith("/*") }
-        return filename to concreteMime
-    }
-
-    private fun enqueueDownload(
-        url: String,
-        userAgent: String?,
-        contentDisposition: String?,
-        mimetype: String?,
-        incognito: Boolean,
-        referer: String?,
-    ) {
-        if (!UrlSecurity.isHttpOrHttps(url)) {
-            Toast.makeText(context, "このURL形式はダウンロードできません", Toast.LENGTH_SHORT).show()
-            return
-        }
-        // API 26-28 require runtime WRITE_EXTERNAL_STORAGE permission for public Downloads directory
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
-            context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
-        ) {
-            callbacks.onRequestStoragePermission { granted ->
-                if (granted) {
-                    enqueueDownload(url, userAgent, contentDisposition, mimetype, incognito, referer)
-                } else {
-                    Toast.makeText(context, "ストレージ権限がないためダウンロードできません", Toast.LENGTH_LONG).show()
-                }
-            }
-            return
-        }
-        try {
-            val uri = Uri.parse(url)
-            val (filename, concreteMime) = sanitizeDownloadFilename(url, contentDisposition, mimetype)
-            val req = DownloadManager.Request(uri).apply {
-                setTitle(filename)
-                setDescription("ダウンロード中...")
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
-                if (!concreteMime.isNullOrBlank()) {
-                    setMimeType(concreteMime)
-                }
-                val rawUa = userAgent?.takeIf { it.isNotBlank() }
-                    ?: cachedDefaultUa
-                    ?: WebSettings.getDefaultUserAgent(context).also { cachedDefaultUa = it }
-                UrlSecurity.sanitizeHeaderValue(rawUa)?.let { ua ->
-                    addRequestHeader("User-Agent", ua)
-                }
-                UrlSecurity.sanitizeReferer(referer, url, incognito)?.let { ref ->
-                    addRequestHeader("Referer", ref)
-                }
-                if (mimetype?.startsWith("image/", ignoreCase = true) == true ||
-                    concreteMime?.startsWith("image/", ignoreCase = true) == true
-                ) {
-                    addRequestHeader("Accept", IMAGE_ACCEPT_HEADER)
-                }
-                if (!incognito) {
-                    UrlSecurity.sanitizeHeaderValue(CookieManager.getInstance().getCookie(url))?.let { cookie ->
-                        addRequestHeader("Cookie", cookie)
-                    }
-                }
-            }
-            val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            dm.enqueue(req)
-            val note = if (incognito) "（端末のDownloadsフォルダに保存されます）" else ""
-            Toast.makeText(context, "ダウンロード開始: $filename$note", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Toast.makeText(context, "ダウンロード失敗: ${e.message}", Toast.LENGTH_SHORT).show()
-        }
     }
 
     private fun showLinkContextDialog(
@@ -1165,7 +1008,18 @@ class TabWebViewPool(
                     1 -> callbacks.onOpenNewTabRequested(url, background = false, incognito = incognito, referer = linkReferer)
                     2 -> copyToClipboard(url)
                     3 -> imageUrl?.let { callbacks.onOpenNewTabRequested(it, background = false, incognito = incognito, referer = imageReferer) }
-                    4 -> imageUrl?.let { enqueueDownload(it, userAgent, null, "image/*", incognito, imageReferer) }
+                    4 -> imageUrl?.let {
+                        WebDownloadHelper.enqueueDownload(
+                            context = context,
+                            url = it,
+                            userAgent = userAgent,
+                            contentDisposition = null,
+                            mimetype = "image/*",
+                            incognito = incognito,
+                            referer = imageReferer,
+                            onRequestStoragePermission = callbacks::onRequestStoragePermission,
+                        )
+                    }
                     5 -> imageUrl?.let { copyToClipboard(it) }
                 }
             }
@@ -1185,7 +1039,16 @@ class TabWebViewPool(
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> callbacks.onOpenNewTabRequested(url, background = false, incognito = incognito, referer = referer)
-                    1 -> enqueueDownload(url, userAgent, null, "image/*", incognito, referer)
+                    1 -> WebDownloadHelper.enqueueDownload(
+                        context = context,
+                        url = url,
+                        userAgent = userAgent,
+                        contentDisposition = null,
+                        mimetype = "image/*",
+                        incognito = incognito,
+                        referer = referer,
+                        onRequestStoragePermission = callbacks::onRequestStoragePermission,
+                    )
                     2 -> copyToClipboard(url)
                 }
             }
@@ -1235,11 +1098,5 @@ class TabWebViewPool(
         true
     }
 
-    private fun extractHostSafe(url: String): String {
-        return try {
-            Uri.parse(url).host?.lowercase() ?: ""
-        } catch (_: Exception) {
-            ""
-        }
-    }
+    private fun extractHostSafe(url: String): String = UrlSecurity.extractHostSafe(url)
 }

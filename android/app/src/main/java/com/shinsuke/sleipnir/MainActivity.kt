@@ -19,7 +19,6 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.KeyEvent
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
@@ -61,9 +60,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     private lateinit var gestureOverlay: GestureOverlayView
     private lateinit var tabBar: TabBarView
     private lateinit var fullscreenContainer: FrameLayout
-    private lateinit var fullscreenControlsBar: LinearLayout
-    private lateinit var fullscreenGridBtn: SleipnirGridIconView
-    private lateinit var fullscreenExitBtn: SleipnirFullscreenIconView
+    private lateinit var fullscreenControlsBar: DraggableFullscreenBar
     private lateinit var nativeImageViewer: NativeImageViewerOverlay
     private var quickMenuSheet: QuickMenuSheet? = null
     private var activeBookmarksDialog: android.app.Dialog? = null
@@ -102,9 +99,6 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         private const val REQ_IMPORT_BACKUP = 1003
         private const val REQ_WRITE_STORAGE = 1004
         private const val REQ_IMPORT_BOOKMARKS_HTML = 1005
-        private const val PREFS_UI = "sleipnir_ui_prefs"
-        private const val KEY_FS_BAR_TX_DP = "fs_bar_tx_dp"
-        private const val KEY_FS_BAR_TY_DP = "fs_bar_ty_dp"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -114,6 +108,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         snapshot = initOut.snapshot
         RustBridge.initImgCache(cacheDir.absolutePath)
         ImageProxyClient.installServiceWorkerHook()
+        if ((applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
+            WebView.setWebContentsDebuggingEnabled(true)
+        }
 
         buildUi()
         webViewPool = TabWebViewPool(this, webContainer, this, this)
@@ -388,94 +385,14 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             ),
         )
         // Official Sleipnir fullscreen floating controls (shown on touch, auto-hidden after 3.5s, draggable & saved)
-        val fsTouchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop.toFloat()
-        fullscreenControlsBar = object : LinearLayout(this) {
-            private var downRawX = 0f
-            private var downRawY = 0f
-            private var startTx = 0f
-            private var startTy = 0f
-            private var dragging = false
-
-            override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downRawX = ev.rawX
-                        downRawY = ev.rawY
-                        startTx = translationX
-                        startTy = translationY
-                        dragging = false
-                        uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        val dx = ev.rawX - downRawX
-                        val dy = ev.rawY - downRawY
-                        if (kotlin.math.hypot(dx.toDouble(), dy.toDouble()) > fsTouchSlop) {
-                            dragging = true
-                            parent?.requestDisallowInterceptTouchEvent(true)
-                            return true
-                        }
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        if (!dragging && browserFullscreenMode) {
-                            showFullscreenControlsTemporarily()
-                        }
-                    }
-                }
-                return false
-            }
-
-            override fun onTouchEvent(ev: MotionEvent): Boolean {
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_MOVE -> {
-                        if (dragging) {
-                            translationX = startTx + (ev.rawX - downRawX)
-                            translationY = startTy + (ev.rawY - downRawY)
-                            clampFullscreenControlsPosition()
-                            return true
-                        }
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        if (dragging) {
-                            clampFullscreenControlsPosition()
-                            getSharedPreferences(PREFS_UI, MODE_PRIVATE).edit()
-                                .putFloat(KEY_FS_BAR_TX_DP, translationX / d)
-                                .putFloat(KEY_FS_BAR_TY_DP, translationY / d)
-                                .apply()
-                            dragging = false
-                        }
-                        if (browserFullscreenMode) {
-                            showFullscreenControlsTemporarily()
-                        }
-                        return true
-                    }
-                }
-                return super.onTouchEvent(ev)
-            }
-        }.apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#E62B2B2B"))
-            elevation = 8f * d
-            val btnW = (48 * d).toInt()
-            val btnH = (48 * d).toInt()
-            fullscreenGridBtn = SleipnirGridIconView(this@MainActivity).apply {
-                contentDescription = "クイックメニュー"
-                setIconColor(Color.parseColor("#B0B5BC"))
-                setOnClickListener {
-                    uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
-                    onOpenQuickMenu()
-                }
-            }
-            fullscreenExitBtn = SleipnirFullscreenIconView(this@MainActivity).apply {
-                contentDescription = "全画面表示を終了"
-                exitMode = true
-                setIconColor(Color.parseColor("#B0B5BC"), Color.parseColor("#2B2B2B"))
-                setOnClickListener { setBrowserFullscreen(false) }
-            }
-            addView(fullscreenGridBtn, LinearLayout.LayoutParams(btnW, btnH))
-            addView(fullscreenExitBtn, LinearLayout.LayoutParams(btnW, btnH))
-        }
+        fullscreenControlsBar = DraggableFullscreenBar(
+            context = this,
+            isFullscreenActive = { browserFullscreenMode },
+            onInteractionStart = { uiHandler.removeCallbacks(hideFullscreenControlsRunnable) },
+            onInteractionEnd = { showFullscreenControlsTemporarily() },
+            onQuickMenuClick = { onOpenQuickMenu() },
+            onExitFullscreenClick = { setBrowserFullscreen(false) },
+        )
         outerLayout.addView(
             fullscreenControlsBar,
             FrameLayout.LayoutParams(
@@ -484,7 +401,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                 Gravity.BOTTOM or Gravity.START,
             ),
         )
-        restoreFullscreenControlsPosition()
+        fullscreenControlsBar.restorePosition()
         nativeImageViewer = NativeImageViewerOverlay(
             context = this,
             onSaveImage = { url, ref ->
@@ -551,12 +468,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                 } else {
                     rootLayout.setPadding(sysWithIme.left, sysWithIme.top, sysWithIme.right, sysWithIme.bottom)
                 }
-                val fLp = fullscreenControlsBar.layoutParams as? FrameLayout.LayoutParams
-                if (fLp != null && (fLp.leftMargin != navOnly.left || fLp.bottomMargin != navOnly.bottom)) {
-                    fLp.leftMargin = navOnly.left
-                    fLp.bottomMargin = navOnly.bottom
-                    fullscreenControlsBar.layoutParams = fLp
-                }
+                fullscreenControlsBar.updateInsets(navOnly.left, navOnly.top, navOnly.right, navOnly.bottom)
             } else {
                 @Suppress("DEPRECATION")
                 run {
@@ -568,7 +480,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                     cachedNavRightInset = cachedRightInset
                     cachedNavBottomInset = cachedBottomInset
                     if (browserFullscreenMode) {
-                        rootLayout.setPadding(cachedLeftInset, 0, cachedRightInset, 0)
+                        rootLayout.setPadding(cachedNavLeftInset, 0, cachedNavRightInset, 0)
                     } else {
                         rootLayout.setPadding(
                             cachedLeftInset,
@@ -577,12 +489,12 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                             cachedBottomInset,
                         )
                     }
-                    val fLp = fullscreenControlsBar.layoutParams as? FrameLayout.LayoutParams
-                    if (fLp != null && (fLp.leftMargin != cachedNavLeftInset || fLp.bottomMargin != cachedNavBottomInset)) {
-                        fLp.leftMargin = cachedNavLeftInset
-                        fLp.bottomMargin = cachedNavBottomInset
-                        fullscreenControlsBar.layoutParams = fLp
-                    }
+                    fullscreenControlsBar.updateInsets(
+                        cachedNavLeftInset,
+                        cachedTopInset,
+                        cachedNavRightInset,
+                        cachedNavBottomInset,
+                    )
                 }
             }
             insets
@@ -840,35 +752,40 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         }
     }
 
-    private fun clampFullscreenControlsPosition() {
-        val parentW = outerLayout.width
-        val parentH = outerLayout.height
-        val barW = fullscreenControlsBar.width
-        val barH = fullscreenControlsBar.height
-        if (parentW <= 0 || parentH <= 0 || barW <= 0 || barH <= 0) return
-        val lp = fullscreenControlsBar.layoutParams as? FrameLayout.LayoutParams
-        val leftM = lp?.leftMargin ?: cachedNavLeftInset
-        val bottomM = lp?.bottomMargin ?: cachedNavBottomInset
-        val maxTx = (parentW - leftM - cachedNavRightInset - barW).coerceAtLeast(0).toFloat()
-        val minTy = -(parentH - cachedTopInset - bottomM - barH).coerceAtLeast(0).toFloat()
-        fullscreenControlsBar.translationX = fullscreenControlsBar.translationX.coerceIn(0f, maxTx)
-        fullscreenControlsBar.translationY = fullscreenControlsBar.translationY.coerceIn(minTy, 0f)
-    }
-
-    private fun restoreFullscreenControlsPosition() {
-        val d = resources.displayMetrics.density
-        val prefs = getSharedPreferences(PREFS_UI, MODE_PRIVATE)
-        val txDp = prefs.getFloat(KEY_FS_BAR_TX_DP, 0f)
-        val tyDp = prefs.getFloat(KEY_FS_BAR_TY_DP, 0f)
-        fullscreenControlsBar.translationX = txDp * d
-        fullscreenControlsBar.translationY = tyDp * d
-        fullscreenControlsBar.post { clampFullscreenControlsPosition() }
+    private fun applyImmersiveSystemBars(hide: Boolean, hideIme: Boolean = false) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.insetsController?.apply {
+                if (hide) {
+                    val types = if (hideIme) {
+                        WindowInsets.Type.ime() or WindowInsets.Type.systemBars()
+                    } else {
+                        WindowInsets.Type.systemBars()
+                    }
+                    hide(types)
+                    systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else {
+                    show(WindowInsets.Type.systemBars())
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = if (hide) {
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
     }
 
     private fun showFullscreenControlsTemporarily() {
         uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
         fullscreenControlsBar.visibility = View.VISIBLE
-        fullscreenControlsBar.post { clampFullscreenControlsPosition() }
+        fullscreenControlsBar.post { fullscreenControlsBar.clampPosition() }
         uiHandler.postDelayed(hideFullscreenControlsRunnable, 3500L)
     }
 
@@ -1001,24 +918,9 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             urlBar.visibility = View.GONE
             tabBar.visibility = View.GONE
             progressBar.visibility = View.GONE
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                window.insetsController?.apply {
-                    hide(WindowInsets.Type.systemBars())
-                    systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                window.decorView.systemUiVisibility = (
-                    View.SYSTEM_UI_FLAG_FULLSCREEN or
-                        View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                        View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                        View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                    )
-            }
+            applyImmersiveSystemBars(hide = true)
             showFullscreenControlsTemporarily()
-            rootLayout.setPadding(cachedLeftInset, 0, cachedRightInset, 0)
+            rootLayout.setPadding(cachedNavLeftInset, 0, cachedNavRightInset, 0)
             val host = snapshot.activeTab()?.url?.let {
                 try { Uri.parse(it).host } catch (_: Exception) { null }
             } ?: ""
@@ -1036,16 +938,11 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             if (isPageLoading) {
                 progressBar.visibility = View.VISIBLE
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                window.insetsController?.show(WindowInsets.Type.systemBars())
-            } else {
-                @Suppress("DEPRECATION")
-                window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
-            }
+            applyImmersiveSystemBars(hide = false)
         }
     }
 
-    private fun openBookmarksDialog() {
+    private fun openBookmarksDialog(initialTab: Int = 0) {
         val cur = snapshot.activeTab()
         activeBookmarksDialog?.let {
             if (it.isShowing) it.dismiss()
@@ -1100,6 +997,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                     }
                 }
             },
+            initialTab = initialTab,
         )
     }
 
@@ -1166,20 +1064,8 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                     }
                     2 -> showTabListDialog()
                     3 -> dispatchAndRender("restore_closed_tab", reloadTab = true)
-                    4 -> openBookmarksDialog()
-                    5 -> {
-                        val history = RustBridge.fetchHistory()
-                        BrowserDialogs.showHistoryDialog(
-                            context = this,
-                            history = history,
-                            onOpenUrl = { url ->
-                                if (UrlSecurity.isSafeWebUrl(url)) {
-                                    webViewPool.loadUrlInCurrent(url)
-                                }
-                            },
-                            onClearHistory = { dispatchAndRender("clear_history") },
-                        )
-                    }
+                    4 -> openBookmarksDialog(initialTab = 0)
+                    5 -> openBookmarksDialog(initialTab = 2)
                     6 -> openFindBar()
                     7 -> {
                         val wv = webViewPool.getCurrentWebView()
@@ -1242,12 +1128,10 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             currentHost = currentHost,
             onDispatch = { cmd, params -> dispatchAndRender(cmd, params) },
             onClearBrowserCache = {
-                webViewPool.getCurrentWebView()?.clearCache(true)
+                webViewPool.clearBrowserCache()
                 CookieManager.getInstance().removeAllCookies(null)
                 WebStorage.getInstance().deleteAllData()
-                Thread({
-                    RustBridge.clearImgCache()
-                }, "sleipnir-img-clear").apply { isDaemon = true }.start()
+                RustBridge.ioExecutor.execute { RustBridge.clearImgCache() }
             },
             onExportBackup = { startExportBackup() },
             onImportBackup = { replace -> startImportBackup(replace) },
@@ -1258,7 +1142,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     }
 
     private fun openGestureConfigScreen() {
-        BrowserDialogs.showGestureConfigDialog(
+        GestureConfigDialog.show(
             context = this,
             getSnapshot = { snapshot },
             onSetToggle = { key, enabled ->
@@ -1317,167 +1201,18 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         if (resultCode != RESULT_OK || data?.data == null) return
         val uri = data.data ?: return
 
-        if (requestCode == REQ_EXPORT_BACKUP) {
-            RustBridge.ioExecutor.execute {
-                try {
-                    val out = RustBridge.dispatch("export_backup")
-                    val json = out.data?.optString("backup_json", "") ?: ""
-                    if (json.isEmpty()) {
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            Toast.makeText(this, "バックアップ生成に失敗しました", Toast.LENGTH_SHORT).show()
-                        }
-                        return@execute
-                    }
-                    val stream = contentResolver.openOutputStream(uri)
-                    if (stream == null) {
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            Toast.makeText(this, "出力先を開けませんでした", Toast.LENGTH_SHORT).show()
-                        }
-                        return@execute
-                    }
-                    stream.use { it.write(json.toByteArray(Charsets.UTF_8)) }
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        Toast.makeText(this, "バックアップを書き出しました", Toast.LENGTH_SHORT).show()
-                    }
-                } catch (e: Exception) {
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        Toast.makeText(this, "書き出しエラー: ${e.message}", Toast.LENGTH_LONG).show()
-                    }
+        when (requestCode) {
+            REQ_EXPORT_BACKUP -> BackupIoManager.exportBackup(this, uri)
+            REQ_IMPORT_BACKUP -> BackupIoManager.importBackup(this, uri, pendingImportReplace) { out, replaceMode ->
+                if (replaceMode) {
+                    webViewPool.evictAll()
                 }
+                snapshot = out.snapshot
+                applySnapshot(reloadActiveTab = true)
             }
-        } else if (requestCode == REQ_IMPORT_BACKUP) {
-            val replaceMode = pendingImportReplace
-            RustBridge.ioExecutor.execute {
-                try {
-                    val maxBytes = 10 * 1024 * 1024
-                    var tooLarge = false
-                    val json = contentResolver.openInputStream(uri)?.use { input ->
-                        val out = java.io.ByteArrayOutputStream()
-                        val buf = ByteArray(8192)
-                        var total = 0
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            total += n
-                            if (total > maxBytes) {
-                                tooLarge = true
-                                return@use null
-                            }
-                            out.write(buf, 0, n)
-                        }
-                        out.toString(Charsets.UTF_8.name())
-                    }
-                    if (tooLarge) {
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            Toast.makeText(this, "ファイルが大きすぎます (上限10MB)", Toast.LENGTH_LONG).show()
-                        }
-                        return@execute
-                    }
-                    if (!json.isNullOrBlank()) {
-                        val out = RustBridge.dispatch(
-                            "import_backup",
-                            mapOf("json" to json, "replace" to replaceMode),
-                        )
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            if (out.ok) {
-                                if (replaceMode) {
-                                    webViewPool.evictAll()
-                                }
-                                snapshot = out.snapshot
-                                applySnapshot(reloadActiveTab = true)
-                                val b = out.data?.optInt("bookmarks_imported", 0) ?: 0
-                                val t = out.data?.optInt("tabs_imported", 0) ?: 0
-                                Toast.makeText(this, "復元完了: ブックマーク $b 件 / タブ $t 件", Toast.LENGTH_LONG).show()
-                            } else if (!out.error.isNullOrBlank()) {
-                                Toast.makeText(this, out.error, Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        Toast.makeText(this, "読み込みエラー: ${e.message}", Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-        } else if (requestCode == REQ_IMPORT_BOOKMARKS_HTML) {
-            RustBridge.ioExecutor.execute {
-                try {
-                    val maxBytes = 10 * 1024 * 1024
-                    var tooLarge = false
-                    val rawBytes = contentResolver.openInputStream(uri)?.use { input ->
-                        val out = java.io.ByteArrayOutputStream()
-                        val buf = ByteArray(8192)
-                        var total = 0
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n <= 0) break
-                            total += n
-                            if (total > maxBytes) {
-                                tooLarge = true
-                                return@use null
-                            }
-                            out.write(buf, 0, n)
-                        }
-                        out.toByteArray()
-                    }
-                    val html = rawBytes?.let { bytes ->
-                        // Try strict UTF-8 first, then fall back to Shift_JIS (Windows-31J) for PC Sleipnir exports
-                        try {
-                            Charsets.UTF_8.newDecoder()
-                                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
-                                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
-                                .decode(java.nio.ByteBuffer.wrap(bytes))
-                                .toString()
-                        } catch (_: Exception) {
-                            try {
-                                java.nio.charset.Charset.forName("Shift_JIS")
-                                    .decode(java.nio.ByteBuffer.wrap(bytes))
-                                    .toString()
-                            } catch (_: Exception) {
-                                String(bytes, Charsets.UTF_8)
-                            }
-                        }
-                    }
-                    if (tooLarge) {
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            Toast.makeText(this, "ファイルが大きすぎます (上限10MB)", Toast.LENGTH_LONG).show()
-                        }
-                        return@execute
-                    }
-                    if (!html.isNullOrBlank()) {
-                        val out = RustBridge.dispatch("import_bookmarks_html", mapOf("html" to html))
-                        runOnUiThread {
-                            if (isFinishing || isDestroyed) return@runOnUiThread
-                            if (out.ok) {
-                                snapshot = out.snapshot
-                                applySnapshot(reloadActiveTab = false)
-                                val b = out.data?.optInt("bookmarks_imported", 0) ?: 0
-                                val f = out.data?.optInt("folders_created", 0) ?: 0
-                                val dup = out.data?.optInt("skipped_duplicates", 0) ?: 0
-                                Toast.makeText(
-                                    this,
-                                    "HTML取込完了: ブックマーク $b 件 / フォルダ $f 件（重複 $dup 件スキップ）",
-                                    Toast.LENGTH_LONG,
-                                ).show()
-                            } else if (!out.error.isNullOrBlank()) {
-                                Toast.makeText(this, out.error, Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    }
-                } catch (e: Exception) {
-                    runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
-                        Toast.makeText(this, "HTML読み込みエラー: ${e.message}", Toast.LENGTH_LONG).show()
-                    }
-                }
+            REQ_IMPORT_BOOKMARKS_HTML -> BackupIoManager.importBookmarksHtml(this, uri) { out ->
+                snapshot = out.snapshot
+                applySnapshot(reloadActiveTab = false)
             }
         }
     }
@@ -1637,6 +1372,34 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         applySnapshot(reloadActiveTab = false)
     }
 
+    override fun onUrlUpdated(tabId: Long, url: String, title: String?) {
+        val prevTab = snapshot.tabs.firstOrNull { it.id == tabId } ?: return
+        if (prevTab.url == url && (title.isNullOrBlank() || prevTab.title == title)) return
+        val shouldRecord = !prevTab.isIncognito && UrlSecurity.isHttpOrHttps(url)
+        val cleanTitle = title?.takeIf { it.isNotBlank() }
+        RustBridge.updateTabMetaAsync(tabId, url, cleanTitle, shouldRecord)
+        snapshot = snapshot.copy(
+            tabs = snapshot.tabs.map {
+                if (it.id == tabId) it.copy(url = url, title = cleanTitle ?: it.title) else it
+            },
+        )
+        if (snapshot.activeTab()?.id == tabId) {
+            snapshot.activeTab()?.let { active ->
+                updateAddressDisplay(active)
+                val dark = snapshot.settings.darkMode
+                val textCol = if (dark) Color.WHITE else Color.parseColor("#15181E")
+                bookmarkBtn.text = if (snapshot.isBookmarked(active.url)) "★" else "☆"
+                bookmarkBtn.setTextColor(
+                    if (snapshot.isBookmarked(active.url)) Color.parseColor("#FFD54F") else textCol,
+                )
+            }
+            if (!urlInput.hasFocus()) {
+                urlInput.setText(if (url == "about:blank") "" else url)
+            }
+        }
+        tabBar.render(snapshot)
+    }
+
     override fun onTitleReceived(tabId: Long, title: String) {
         RustBridge.updateTabMetaAsync(tabId, null, title, false)
         snapshot = snapshot.copy(
@@ -1690,22 +1453,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         fullscreenContainer.addView(view)
         fullscreenContainer.visibility = View.VISIBLE
         customViewCallback = callback
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.insetsController?.apply {
-                hide(WindowInsets.Type.ime() or WindowInsets.Type.systemBars())
-                systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = (
-                View.SYSTEM_UI_FLAG_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                )
-        }
+        applyImmersiveSystemBars(hide = true, hideIme = true)
     }
 
     override fun onHideCustomView() {
@@ -1714,28 +1462,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         fullscreenContainer.visibility = View.GONE
         fullscreenContainer.removeAllViews()
         cb?.onCustomViewHidden()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            if (!browserFullscreenMode) {
-                window.insetsController?.show(WindowInsets.Type.systemBars())
-            } else {
-                window.insetsController?.apply {
-                    hide(WindowInsets.Type.systemBars())
-                    systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                }
-            }
-        } else {
-            @Suppress("DEPRECATION")
-            window.decorView.systemUiVisibility = if (!browserFullscreenMode) {
-                View.SYSTEM_UI_FLAG_VISIBLE
-            } else {
-                View.SYSTEM_UI_FLAG_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
-                    View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
-                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
-                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
-                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-            }
-        }
+        applyImmersiveSystemBars(hide = browserFullscreenMode)
     }
 
     override fun onShowFileChooser(

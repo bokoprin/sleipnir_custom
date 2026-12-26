@@ -4,154 +4,12 @@ import android.net.Uri
 import android.webkit.WebMessage
 import android.webkit.WebMessagePort
 import android.webkit.WebView
-import org.json.JSONArray
-import org.json.JSONObject
-
-enum class ViewerSite {
-    NONE,
-    X,
-    PIXIV,
-}
 
 /**
- * Callback interface from injected Pixiv / X WebMessagePort into MainActivity / NativeImageViewerOverlay.
- */
-interface ViewerBridgeCallbacks {
-    fun onOpenViewer(
-        pages: List<ViewerPage>,
-        startIndex: Int,
-        pageReferer: String?,
-        artworkId: String?,
-        site: ViewerSite,
-    )
-    fun onUpdateViewerPages(
-        pages: List<ViewerPage>,
-        artworkId: String?,
-        selectedIndex: Int?,
-    )
-    fun onPrefetchUrls(urls: Array<String>)
-    fun onEngageResult(message: String)
-}
-
-/**
- * Parses and validates JSON messages arriving on a per-WebView main-frame `WebMessagePort`.
- */
-object ViewerMessageHandler {
-    private const val MAX_PAYLOAD_BYTES = 128 * 1024
-
-    fun handleMessage(
-        messageJson: String,
-        isIncognito: Boolean,
-        isActiveTab: Boolean,
-        fallbackPageUrl: String?,
-        callbacks: ViewerBridgeCallbacks,
-    ) {
-        if (isIncognito || !isActiveTab) return
-        if (messageJson.isEmpty() || messageJson.length > MAX_PAYLOAD_BYTES) return
-        try {
-            val env = JSONObject(messageJson)
-            when (env.optString("type")) {
-                "openViewer" -> {
-                    val pages = parseValidatedPages(env.optJSONArray("pages"))
-                    if (pages.isEmpty()) return
-                    val idx = env.optInt("index", 0).coerceIn(0, pages.size - 1)
-                    val artworkId = env.optString("artworkId", "").takeIf { it.isNotBlank() && it.length <= 32 }
-                    val ref = safeSiteReferer(fallbackPageUrl)
-                    val site = resolveViewerSite(env.optString("site", ""), fallbackPageUrl)
-                    callbacks.onOpenViewer(pages, idx, ref, artworkId, site)
-                }
-                "updatePages" -> {
-                    val pages = parseValidatedPages(env.optJSONArray("pages"))
-                    if (pages.isEmpty()) return
-                    val artworkId = env.optString("artworkId", "").takeIf { it.isNotBlank() && it.length <= 32 }
-                    val selectedIndex = if (env.has("index") && !env.isNull("index")) {
-                        env.optInt("index", 0).coerceIn(0, pages.size - 1)
-                    } else {
-                        null
-                    }
-                    callbacks.onUpdateViewerPages(pages, artworkId, selectedIndex)
-                }
-                "prefetchUrls" -> {
-                    val arr = env.optJSONArray("urls") ?: return
-                    val limit = arr.length().coerceAtMost(24)
-                    val list = ArrayList<String>(limit)
-                    for (i in 0 until limit) {
-                        val u = arr.optString(i, "")
-                        if (ImageProxyClient.isSupportedImageHostFast(u)) {
-                            list.add(u)
-                        }
-                    }
-                    if (list.isNotEmpty()) {
-                        callbacks.onPrefetchUrls(list.toTypedArray())
-                    }
-                }
-                "engageResult" -> {
-                    val msg = env.optString("message", "").trim()
-                    if (msg.isNotEmpty() && msg.length <= 120) {
-                        callbacks.onEngageResult(msg)
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun resolveViewerSite(siteHint: String, pageUrl: String?): ViewerSite {
-        when (siteHint.lowercase()) {
-            "x" -> return ViewerSite.X
-            "pixiv" -> return ViewerSite.PIXIV
-        }
-        if (pageUrl.isNullOrBlank()) return ViewerSite.NONE
-        val host = try {
-            Uri.parse(pageUrl).host?.lowercase()?.trimEnd('.') ?: return ViewerSite.NONE
-        } catch (_: Exception) {
-            return ViewerSite.NONE
-        }
-        return when {
-            host == "pixiv.net" || host.endsWith(".pixiv.net") -> ViewerSite.PIXIV
-            host == "x.com" || host.endsWith(".x.com") || host == "twitter.com" || host.endsWith(".twitter.com") -> ViewerSite.X
-            else -> ViewerSite.NONE
-        }
-    }
-
-    private fun safeSiteReferer(pageUrl: String?): String? {
-        if (pageUrl.isNullOrBlank()) return null
-        val host = try {
-            Uri.parse(pageUrl).host?.lowercase()?.trimEnd('.') ?: return null
-        } catch (_: Exception) {
-            return null
-        }
-        return when {
-            host == "pixiv.net" || host.endsWith(".pixiv.net") -> "https://www.pixiv.net/"
-            host == "x.com" || host.endsWith(".x.com") -> "https://x.com/"
-            host == "twitter.com" || host.endsWith(".twitter.com") -> "https://twitter.com/"
-            else -> null
-        }
-    }
-
-    private fun parseValidatedPages(arr: JSONArray?): List<ViewerPage> {
-        if (arr == null) return emptyList()
-        val limit = arr.length().coerceAtMost(200)
-        val result = ArrayList<ViewerPage>(limit)
-        for (i in 0 until limit) {
-            val p = arr.optJSONObject(i) ?: continue
-            val preview = p.optString("previewUrl", "")
-            val high = p.optString("highResUrl", preview)
-            val orig = p.optString("origUrl", high)
-            if (!ImageProxyClient.isSupportedImageHostFast(preview)) continue
-            val validHigh = if (ImageProxyClient.isSupportedImageHostFast(high)) high else preview
-            val validOrig = if (ImageProxyClient.isSupportedImageHostFast(orig)) orig else validHigh
-            result.add(ViewerPage(previewUrl = preview, highResUrl = validHigh, origUrl = validOrig))
-        }
-        return result
-    }
-}
-
-/**
- * Lightweight CSS + capture-phase image tap hook injector for Pixiv and X (Twitter).
+ * Lightweight capture-phase image tap hook & engage bridge injector for Pixiv and X (Twitter).
  * Uses `WebView.createWebMessageChannel()` + `postWebMessage()` scoped strictly to the main frame
  * and exact HTTPS origin (zero `addJavascriptInterface` exposure to third-party sites/iframes).
- * Supports bidirectional commands (X like+repost, Pixiv bookmark) triggered from NativeImageViewerOverlay.
+ * Supports both legacy X (`data-testid`) and new X mobile web (`data-engagement-action` / `role="group"`).
  * Preserves native `<video>` and Pixiv ugoira `<canvas>` playback untouched.
  */
 object SiteInjector {
@@ -179,7 +37,7 @@ object SiteInjector {
     fun shouldInject(url: String?): Boolean = allowedOrigin(url) != null
 
     /**
-     * Injects lightweight CSS/JS and establishes a main-frame `WebMessagePort` scoped to the
+     * Injects JS hooks and establishes a main-frame `WebMessagePort` scoped to the
      * exact HTTPS origin of Pixiv / X. Disabled for incognito tabs.
      * Returns the native-side `WebMessagePort` so the caller can close it on navigation/destroy.
      */
@@ -228,8 +86,7 @@ object SiteInjector {
         return nativePort
     }
 
-    private const val INJECT_SCRIPT = """
-(function() {
+    private const val BRIDGE_CORE_JS = """
   function sendBridge(obj) {
     var p = window.__sleipnirPort;
     if (!p || typeof p.postMessage !== 'function') return false;
@@ -264,7 +121,6 @@ object SiteInjector {
   if (!window.__sleipnirMsgBound) {
     window.__sleipnirMsgBound = true;
     window.addEventListener('message', function(e) {
-      // Only accept WebMessageChannel handshake from native Android postWebMessage (source === null).
       if (!e || e.source !== null) return;
       if (e.data === 'sleipnir-viewer-init' && e.ports && e.ports[0]) {
         bindPort(e.ports[0]);
@@ -276,64 +132,215 @@ object SiteInjector {
   var isPixiv = host === 'pixiv.net' || host.endsWith('.pixiv.net');
   var isX = host === 'x.com' || host.endsWith('.x.com') || host === 'twitter.com' || host.endsWith('.twitter.com');
 
+  function isTargetImgUrl(u) {
+    if (!u || typeof u !== 'string') return false;
+    return u.indexOf('https://i.pximg.net/') === 0 || u.indexOf('https://pbs.twimg.com/media/') === 0;
+  }
+"""
+
+    private const val X_SITE_JS = """
   function extractMediaId(url) {
     if (!url || typeof url !== 'string') return '';
     var m = url.match(/pbs\.twimg\.com\/media\/([A-Za-z0-9_-]+)/);
     return (m && m[1]) ? m[1] : '';
   }
 
-  function hasLikeControl(el) {
-    return !!(el && el.querySelector && el.querySelector('[data-testid="like"],[data-testid="unlike"]'));
+  function isDisabledEl(el) {
+    return !el || el.disabled || el.getAttribute('aria-disabled') === 'true';
   }
 
-  function findTweetContainerFromEl(el) {
-    if (!el || !el.closest) return null;
-    var candidates = [
-      el.closest('article[data-testid="tweet"]'),
-      el.closest('article'),
-      el.closest('[data-testid="cellInnerDiv"]')
-    ];
-    for (var i = 0; i < candidates.length; i++) {
-      if (candidates[i] && hasLikeControl(candidates[i])) {
-        return candidates[i];
-      }
-    }
-    var cur = el.parentElement;
-    for (var depth = 0; depth < 18 && cur; depth++) {
+  function isLoginWallLink(el) {
+    if (!el || el.tagName !== 'A') return false;
+    var href = el.getAttribute('href') || '';
+    return href.indexOf('launch_app_store=') >= 0 || href.indexOf('/i/flow/login') >= 0 || href.indexOf('/login') === 0;
+  }
+
+  function findXMediaContainer(img) {
+    if (!img || !img.closest) return null;
+    var direct = img.closest('article[data-testid="tweet"]')
+      || img.closest('article')
+      || img.closest('[data-testid="cellInnerDiv"]');
+    if (direct) return direct;
+    var cur = img.parentElement;
+    for (var depth = 0; depth < 12 && cur; depth++) {
       if (cur.querySelectorAll) {
-        var likes = cur.querySelectorAll('[data-testid="like"],[data-testid="unlike"]');
-        if (likes.length === 1) return cur;
-        if (likes.length > 1) break;
+        var all = cur.querySelectorAll('img');
+        var mediaCount = 0;
+        for (var i = 0; i < all.length; i++) {
+          var u = all[i].currentSrc || all[i].src || '';
+          if (u.indexOf('https://pbs.twimg.com/media/') === 0) mediaCount++;
+        }
+        if (mediaCount >= 2 && mediaCount <= 4) return cur;
+        if (mediaCount > 4) return null;
       }
       cur = cur.parentElement;
     }
     return null;
   }
 
-  function findXArticle(tweetId, mediaId) {
+  function findXPostContainer(tweetId, mediaId) {
     var safeId = /^\d+$/.test(tweetId || '') ? tweetId : '';
     var safeMediaId = /^[A-Za-z0-9_-]+$/.test(mediaId || '') ? mediaId : '';
+
+    var cachedImg = window.__sleipnirActiveXImg;
+    if (cachedImg && document.contains(cachedImg)) {
+      var fromImg = findXMediaContainer(cachedImg);
+      if (fromImg) return fromImg;
+    }
+
     var cached = window.__sleipnirActiveXArticle;
-    if (cached && document.contains(cached) && hasLikeControl(cached)) {
-      if (!safeId || cached.querySelector('a[href*="/status/' + safeId + '"]')) {
+    if (cached && document.contains(cached)) {
+      if (!safeId || cached.querySelector('a[href*="/status/' + safeId + '"]') || location.pathname.indexOf('/status/' + safeId) >= 0) {
         return cached;
       }
     }
+
     if (safeId) {
       var links = document.querySelectorAll('a[href*="/status/' + safeId + '"]');
       for (var i = 0; i < links.length; i++) {
-        var cont = findTweetContainerFromEl(links[i]);
-        if (cont) return cont;
+        var art = links[i].closest('article[data-testid="tweet"]') || links[i].closest('article') || links[i].closest('[data-testid="cellInnerDiv"]');
+        if (art) return art;
       }
     }
+
     if (safeMediaId) {
-      var imgs = document.querySelectorAll('img[src*="/media/' + safeMediaId + '"]');
+      var imgs = document.querySelectorAll('img');
       for (var j = 0; j < imgs.length; j++) {
-        var imgCont = findTweetContainerFromEl(imgs[j]);
-        if (imgCont) return imgCont;
+        var u = imgs[j].currentSrc || imgs[j].src || '';
+        if (u.indexOf('/media/' + safeMediaId) >= 0) {
+          var imArt = findXMediaContainer(imgs[j]);
+          if (imArt) return imArt;
+        }
+      }
+    }
+
+    if (safeId && location.pathname.indexOf('/status/' + safeId) >= 0) {
+      var mainArt = document.querySelector('main article[data-testid="tweet"]') || document.querySelector('main article') || document.querySelector('article');
+      if (mainArt) return mainArt;
+    }
+    return null;
+  }
+
+  function findLikeControls(root) {
+    var res = { like: null, unlike: null, loginPrompt: false };
+    if (!root || !root.querySelector) return res;
+
+    res.unlike = root.querySelector('[data-testid="unlike"]');
+    res.like = root.querySelector('[data-testid="like"]');
+    if (res.like || res.unlike) return res;
+
+    // New X mobile web: data-engagement-action="like" / "unlike"
+    var actionWrap = root.querySelector('[data-engagement-action="unlike"]');
+    if (actionWrap) {
+      var uEl = actionWrap.querySelector('button,[role="button"],a') || actionWrap;
+      if (isLoginWallLink(uEl)) { res.loginPrompt = true; return res; }
+      res.unlike = uEl;
+      return res;
+    }
+    var likeWrap = root.querySelector('[data-engagement-action="like"]');
+    if (likeWrap) {
+      var lEl = likeWrap.querySelector('button,[role="button"],a') || likeWrap;
+      if (isLoginWallLink(lEl)) { res.loginPrompt = true; return res; }
+      var lAria = (lEl.getAttribute('aria-label') || '');
+      if (/取り消|unlike|liked|いいね済み/i.test(lAria)) {
+        res.unlike = lEl;
+      } else {
+        res.like = lEl;
+      }
+      return res;
+    }
+
+    // Fallback: scan buttons inside role="group" (then entire post) by aria-label
+    var scope = root.querySelector('[role="group"]') || root;
+    var candidates = scope.querySelectorAll('button,[role="button"],a[aria-label]');
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      var aria = (el.getAttribute('aria-label') || '').trim();
+      if (!aria) continue;
+      if (/(いいねを取り消|いいね済み|\bunlike\b|\bliked\b)/i.test(aria)) {
+        if (isLoginWallLink(el)) { res.loginPrompt = true; return res; }
+        res.unlike = el;
+        break;
+      }
+      if (/(いいね|\blike\b|\blikes\b)/i.test(aria) && !/(取り消|unlike)/i.test(aria)) {
+        if (isLoginWallLink(el)) { res.loginPrompt = true; return res; }
+        res.like = el;
+        break;
+      }
+    }
+    return res;
+  }
+
+  function findRepostControls(root) {
+    var res = { repost: null, unrepost: null, loginPrompt: false };
+    if (!root || !root.querySelector) return res;
+
+    res.unrepost = root.querySelector('[data-testid="unretweet"]');
+    res.repost = root.querySelector('[data-testid="retweet"]');
+    if (res.repost || res.unrepost) return res;
+
+    // New X mobile web: data-engagement-action="retweet" / "repost"
+    var unWrap = root.querySelector('[data-engagement-action="unretweet"],[data-engagement-action="unrepost"]');
+    if (unWrap) {
+      var uEl = unWrap.querySelector('button,[role="button"],a') || unWrap;
+      if (isLoginWallLink(uEl)) { res.loginPrompt = true; return res; }
+      res.unrepost = uEl;
+      return res;
+    }
+    var rtWrap = root.querySelector('[data-engagement-action="retweet"],[data-engagement-action="repost"]');
+    if (rtWrap) {
+      var rEl = rtWrap.querySelector('button,[role="button"],a') || rtWrap;
+      if (isLoginWallLink(rEl)) { res.loginPrompt = true; return res; }
+      var rAria = (rEl.getAttribute('aria-label') || '');
+      if (/取り消|undo\s+(repost|retweet)|reposted|retweeted/i.test(rAria)) {
+        res.unrepost = rEl;
+      } else {
+        res.repost = rEl;
+      }
+      return res;
+    }
+
+    var scope = root.querySelector('[role="group"]') || root;
+    var candidates = scope.querySelectorAll('button,[role="button"],a[aria-label]');
+    for (var i = 0; i < candidates.length; i++) {
+      var el = candidates[i];
+      var aria = (el.getAttribute('aria-label') || '').trim();
+      if (!aria) continue;
+      if (/(リポストを取り消|リツイートを取り消|undo\s+(repost|retweet)|\breposted\b)/i.test(aria)) {
+        if (isLoginWallLink(el)) { res.loginPrompt = true; return res; }
+        res.unrepost = el;
+        break;
+      }
+      if (/(リポスト|リツイート|\brepost\b|\breposts\b|\bretweet\b|\bretweets\b)/i.test(aria) && !/(取り消|undo)/i.test(aria)) {
+        if (isLoginWallLink(el)) { res.loginPrompt = true; return res; }
+        res.repost = el;
+        break;
+      }
+    }
+    return res;
+  }
+
+  function findRepostConfirmButton() {
+    var legacy = document.querySelector('[data-testid="retweetConfirm"]');
+    if (legacy) return legacy;
+    var items = document.querySelectorAll('[role="menu"] [role="menuitem"], [data-testid="Dropdown"] [role="menuitem"], [role="menu"] button, [role="dialog"] button');
+    for (var i = 0; i < items.length; i++) {
+      var el = items[i];
+      var txt = (el.innerText || el.textContent || '').trim();
+      if (!txt || txt.length > 24) continue;
+      if (/(引用|quote|取り消|undo|cancel|キャンセル)/i.test(txt)) continue;
+      if (/^(リポスト|リツイート|repost|retweet)$/i.test(txt)) {
+        return el;
       }
     }
     return null;
+  }
+
+  function safeClick(el) {
+    if (!el) return false;
+    var target = (el.closest && el.closest('button,[role="button"],[role="menuitem"]')) || el;
+    target.click();
+    return true;
   }
 
   window.__sleipnirEngageX = function(tweetId) {
@@ -346,52 +353,59 @@ object SiteInjector {
 
     var targetId = tweetId || window.__sleipnirActiveXTweetId || '';
     var targetMediaId = window.__sleipnirActiveXMediaId || '';
-    var art = findXArticle(targetId, targetMediaId);
+    var art = findXPostContainer(targetId, targetMediaId);
     if (!art) {
       finishX('保存しました（対象ポストが見つかりません）');
       return;
     }
 
+    var likeCtrl = findLikeControls(art);
+    var rtCtrl = findRepostControls(art);
+    if (likeCtrl.loginPrompt || rtCtrl.loginPrompt) {
+      finishX('保存しました（Xにログインしてください）');
+      return;
+    }
+    if (!likeCtrl.like && !likeCtrl.unlike && !rtCtrl.repost && !rtCtrl.unrepost) {
+      finishX('保存しました（Xにログインしていないか操作ボタンがありません）');
+      return;
+    }
+
     var liked = false;
     var alreadyLiked = false;
-    var likeBtn = art.querySelector('[data-testid="like"]');
-    var unlikeBtn = art.querySelector('[data-testid="unlike"]');
-    if (unlikeBtn) {
+    if (likeCtrl.unlike) {
       alreadyLiked = true;
-    } else if (likeBtn && !likeBtn.disabled && likeBtn.getAttribute('aria-disabled') !== 'true') {
-      likeBtn.click();
+    } else if (likeCtrl.like && !isDisabledEl(likeCtrl.like)) {
+      safeClick(likeCtrl.like);
       liked = true;
     }
 
-    var rtBtn = art.querySelector('[data-testid="retweet"]');
-    var unrtBtn = art.querySelector('[data-testid="unretweet"]');
-    if (unrtBtn) {
+    if (rtCtrl.unrepost) {
       finishX(liked ? '保存 + ♥しました（🔁済み）' : (alreadyLiked ? '保存しました（♥・🔁済み）' : '保存しました（🔁済み）'));
       return;
     }
 
-    if (!rtBtn || rtBtn.disabled || rtBtn.getAttribute('aria-disabled') === 'true') {
+    if (!rtCtrl.repost || isDisabledEl(rtCtrl.repost)) {
       finishX(liked ? '保存 + ♥しました（リポスト不可）' : (alreadyLiked ? '保存しました（♥済み・リポスト不可）' : '保存しました'));
       return;
     }
 
     setTimeout(function() {
-      var freshArt = findXArticle(targetId, targetMediaId);
+      var freshArt = findXPostContainer(targetId, targetMediaId);
       if (!freshArt) {
         finishX(liked ? '保存 + ♥しました（🔁対象見失い）' : '保存しました（🔁対象見失い）');
         return;
       }
-      if (freshArt.querySelector('[data-testid="unretweet"]')) {
+      var freshRt = findRepostControls(freshArt);
+      if (freshRt.unrepost) {
         finishX(liked ? '保存 + ♥しました（🔁済み）' : (alreadyLiked ? '保存しました（♥・🔁済み）' : '保存しました（🔁済み）'));
         return;
       }
-      var freshRtBtn = freshArt.querySelector('[data-testid="retweet"]');
-      if (!freshRtBtn || !document.contains(freshRtBtn) || freshRtBtn.disabled || freshRtBtn.getAttribute('aria-disabled') === 'true') {
+      if (!freshRt.repost || !document.contains(freshRt.repost) || isDisabledEl(freshRt.repost)) {
         finishX(liked ? '保存 + ♥しました（リポスト不可）' : (alreadyLiked ? '保存しました（♥済み・リポスト不可）' : '保存しました'));
         return;
       }
       try {
-        freshRtBtn.click();
+        safeClick(freshRt.repost);
       } catch (e) {
         finishX(liked ? '保存 + ♥しました' : '保存しました');
         return;
@@ -399,10 +413,10 @@ object SiteInjector {
       var tries = 0;
       var poll = setInterval(function() {
         tries++;
-        var confirmBtn = document.querySelector('[data-testid="retweetConfirm"]');
+        var confirmBtn = findRepostConfirmButton();
         if (confirmBtn) {
           clearInterval(poll);
-          try { confirmBtn.click(); } catch (e) {}
+          try { safeClick(confirmBtn); } catch (e) {}
           finishX(liked ? '保存 + ♥・🔁しました' : (alreadyLiked ? '保存 + 🔁しました（♥済み）' : '保存 + 🔁しました'));
         } else if (tries >= 15) {
           clearInterval(poll);
@@ -412,6 +426,132 @@ object SiteInjector {
     }, 180);
   };
 
+  function toXUrl(u, fmt, name) {
+    try {
+      var parsed = new URL(u);
+      if (parsed.hostname !== 'pbs.twimg.com' || parsed.pathname.indexOf('/media/') !== 0) return u;
+      var extMatch = parsed.pathname.match(/\.(jpg|jpeg|png|webp)$/i);
+      var targetFmt = fmt || parsed.searchParams.get('format') || (extMatch ? extMatch[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg');
+      parsed.pathname = parsed.pathname.replace(/\.(jpg|jpeg|png|webp)$/i, '');
+      parsed.searchParams.set('format', targetFmt);
+      parsed.searchParams.set('name', name);
+      return parsed.toString();
+    } catch (e) {
+      return u;
+    }
+  }
+
+  function extractTweetId(article, img) {
+    try {
+      if (img && img.closest) {
+        var imgLink = img.closest('a[href*="/status/"]');
+        if (imgLink) {
+          var im = (imgLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
+          if (im && im[1]) return im[1];
+        }
+      }
+      if (article) {
+        var timeEl = article.querySelector('a[href*="/status/"] time');
+        if (timeEl) {
+          var tLink = timeEl.closest('a[href*="/status/"]');
+          if (tLink) {
+            var tm = (tLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
+            if (tm && tm[1]) return tm[1];
+          }
+        }
+        var photoLink = article.querySelector('a[href*="/photo/"]');
+        if (photoLink) {
+          var pm = (photoLink.getAttribute('href') || '').match(/\/status\/(\d+)\/photo\//);
+          if (pm && pm[1]) return pm[1];
+        }
+      }
+      var pathMatch = location.pathname.match(/\/status\/(\d+)/);
+      if (pathMatch && pathMatch[1]) return pathMatch[1];
+      if (article) {
+        var link = article.querySelector('a[href*="/status/"]');
+        if (link) {
+          var m = (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
+          if (m && m[1]) return m[1];
+        }
+      }
+    } catch (e) {}
+    return '';
+  }
+
+  function handleXClick(img, e) {
+    var src = img.currentSrc || img.src || '';
+    if (src.indexOf('https://pbs.twimg.com/media/') !== 0) return false;
+    if (img.naturalWidth > 0 && img.naturalWidth < 180 && img.naturalHeight < 180) return false;
+    if (!window.__sleipnirPort) return false;
+
+    var mediaContainer = findXMediaContainer(img);
+    var tweetId = extractTweetId(mediaContainer, img);
+    var rawImgs = mediaContainer ? Array.prototype.slice.call(mediaContainer.querySelectorAll('img')) : [img];
+    var pages = [];
+    var seen = {};
+    var startIndex = 0;
+    var matchedClicked = false;
+    for (var i = 0; i < rawImgs.length && pages.length < 4; i++) {
+      var imEl = rawImgs[i];
+      var u = imEl.currentSrc || imEl.src || '';
+      if (u.indexOf('https://pbs.twimg.com/media/') !== 0) continue;
+      if (imEl !== img && tweetId && imEl.closest) {
+        var statusLink = imEl.closest('a[href*="/status/"]');
+        if (statusLink) {
+          var sm = (statusLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
+          if (sm && sm[1] && sm[1] !== tweetId) continue;
+        }
+      }
+      var med = toXUrl(u, 'webp', 'medium');
+      if (seen[med]) continue;
+      seen[med] = true;
+      if (imEl === img || u === src) {
+        startIndex = pages.length;
+        matchedClicked = true;
+      }
+      pages.push({
+        previewUrl: med,
+        highResUrl: toXUrl(u, 'jpg', 'large'),
+        origUrl: toXUrl(u, null, 'orig')
+      });
+    }
+    if (pages.length === 0 || !matchedClicked) return false;
+
+    window.__sleipnirActiveXImg = img;
+    window.__sleipnirActiveXArticle = mediaContainer || null;
+    window.__sleipnirActiveXTweetId = tweetId;
+    window.__sleipnirActiveXMediaId = extractMediaId(src);
+
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+    sendBridge({
+      type: 'openViewer',
+      site: 'x',
+      artworkId: tweetId,
+      pages: pages,
+      index: startIndex
+    });
+
+    try {
+      var allImgs = document.querySelectorAll('article img');
+      var prefetch = [];
+      for (var j = 0; j < allImgs.length && prefetch.length < 8; j++) {
+        var puRaw = allImgs[j].currentSrc || allImgs[j].src || '';
+        if (puRaw.indexOf('https://pbs.twimg.com/media/') !== 0) continue;
+        var pu = toXUrl(puRaw, 'webp', 'medium');
+        if (isTargetImgUrl(pu) && !seen[pu]) {
+          seen[pu] = true;
+          prefetch.push(pu);
+        }
+      }
+      if (prefetch.length > 0) sendBridge({ type: 'prefetchUrls', urls: prefetch });
+    } catch (err) {}
+    return true;
+  }
+"""
+
+    private const val PIXIV_SITE_JS = """
   function isPixivLoggedInDom() {
     try {
       var mg = document.getElementById('meta-global-data');
@@ -499,7 +639,6 @@ object SiteInjector {
     }
 
     var token = extractPixivCsrfToken();
-    // Always check existing bookmark state first so we never overwrite private/tag/comment settings.
     fetch('/ajax/illust/' + id, { credentials: 'include' })
       .then(function(r) {
         if (r.status === 401 || r.status === 403) return { __authError: true };
@@ -551,177 +690,6 @@ object SiteInjector {
       });
   };
 
-  if (window.__sleipnirInjected) return;
-  window.__sleipnirInjected = true;
-  window.__sleipnirPixivReqSeq = 0;
-
-  // Lightweight CSS: apply content-visibility ONLY on X tweets.
-  // On Pixiv, generic selectors (li[class*="sc-"], section[role="region"]) collapse/overlap
-  // the footer text ("お知らせ 利用規約 ... 日本語 English ...") across artwork images.
-  try {
-    var existingStyle = document.getElementById('sleipnir-lite-css');
-    if (isX) {
-      if (!existingStyle) {
-        var style = document.createElement('style');
-        style.id = 'sleipnir-lite-css';
-        style.textContent = 'article[data-testid="tweet"]{content-visibility:auto;contain-intrinsic-size:auto 280px;}';
-        (document.head || document.documentElement).appendChild(style);
-      }
-    } else if (existingStyle && existingStyle.parentNode) {
-      existingStyle.parentNode.removeChild(existingStyle);
-    }
-  } catch (e) {}
-
-  function isTargetImgUrl(u) {
-    if (!u || typeof u !== 'string') return false;
-    return u.indexOf('https://i.pximg.net/') === 0 || u.indexOf('https://pbs.twimg.com/media/') === 0;
-  }
-
-  function toXUrl(u, fmt, name) {
-    try {
-      var parsed = new URL(u);
-      if (parsed.hostname !== 'pbs.twimg.com' || parsed.pathname.indexOf('/media/') !== 0) return u;
-      var extMatch = parsed.pathname.match(/\.(jpg|jpeg|png|webp)$/i);
-      var targetFmt = fmt || parsed.searchParams.get('format') || (extMatch ? extMatch[1].toLowerCase().replace('jpeg', 'jpg') : 'jpg');
-      parsed.pathname = parsed.pathname.replace(/\.(jpg|jpeg|png|webp)$/i, '');
-      parsed.searchParams.set('format', targetFmt);
-      parsed.searchParams.set('name', name);
-      return parsed.toString();
-    } catch (e) {
-      return u;
-    }
-  }
-
-  function extractTweetId(article, img) {
-    try {
-      if (img && img.closest) {
-        var imgLink = img.closest('a[href*="/status/"]');
-        if (imgLink) {
-          var im = (imgLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
-          if (im && im[1]) return im[1];
-        }
-      }
-      if (article) {
-        var timeEl = article.querySelector('a[href*="/status/"] time');
-        if (timeEl) {
-          var tLink = timeEl.closest('a[href*="/status/"]');
-          if (tLink) {
-            var tm = (tLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
-            if (tm && tm[1]) return tm[1];
-          }
-        }
-        var photoLink = article.querySelector('a[href*="/photo/"]');
-        if (photoLink) {
-          var pm = (photoLink.getAttribute('href') || '').match(/\/status\/(\d+)\/photo\//);
-          if (pm && pm[1]) return pm[1];
-        }
-      }
-      var pathMatch = location.pathname.match(/\/status\/(\d+)/);
-      if (pathMatch && pathMatch[1]) return pathMatch[1];
-      if (article) {
-        var link = article.querySelector('a[href*="/status/"]');
-        if (link) {
-          var m = (link.getAttribute('href') || '').match(/\/status\/(\d+)/);
-          if (m && m[1]) return m[1];
-        }
-      }
-    } catch (e) {}
-    return '';
-  }
-
-  function findXMediaContainer(img) {
-    if (!img || !img.closest) return null;
-    var direct = img.closest('article[data-testid="tweet"]')
-      || img.closest('article')
-      || img.closest('[data-testid="cellInnerDiv"]');
-    if (direct) return direct;
-    var cur = img.parentElement;
-    for (var depth = 0; depth < 10 && cur; depth++) {
-      if (cur.querySelectorAll) {
-        var all = cur.querySelectorAll('img');
-        var mediaCount = 0;
-        for (var i = 0; i < all.length; i++) {
-          var u = all[i].currentSrc || all[i].src || '';
-          if (u.indexOf('https://pbs.twimg.com/media/') === 0) mediaCount++;
-        }
-        if (mediaCount >= 2 && mediaCount <= 4) return cur;
-        if (mediaCount > 4) return null;
-      }
-      cur = cur.parentElement;
-    }
-    return null;
-  }
-
-  function handleXClick(img, e) {
-    var src = img.currentSrc || img.src || '';
-    if (src.indexOf('https://pbs.twimg.com/media/') !== 0) return false;
-    if (img.naturalWidth > 0 && img.naturalWidth < 180 && img.naturalHeight < 180) return false;
-    if (!window.__sleipnirPort) return false;
-
-    var mediaContainer = findXMediaContainer(img);
-    var tweetId = extractTweetId(mediaContainer, img);
-    var rawImgs = mediaContainer ? Array.prototype.slice.call(mediaContainer.querySelectorAll('img')) : [img];
-    var pages = [];
-    var seen = {};
-    var startIndex = 0;
-    var matchedClicked = false;
-    for (var i = 0; i < rawImgs.length && pages.length < 4; i++) {
-      var imEl = rawImgs[i];
-      var u = imEl.currentSrc || imEl.src || '';
-      if (u.indexOf('https://pbs.twimg.com/media/') !== 0) continue;
-      if (imEl !== img && tweetId && imEl.closest) {
-        var statusLink = imEl.closest('a[href*="/status/"]');
-        if (statusLink) {
-          var sm = (statusLink.getAttribute('href') || '').match(/\/status\/(\d+)/);
-          if (sm && sm[1] && sm[1] !== tweetId) continue;
-        }
-      }
-      var med = toXUrl(u, 'webp', 'medium');
-      if (seen[med]) continue;
-      seen[med] = true;
-      if (imEl === img || u === src) {
-        startIndex = pages.length;
-        matchedClicked = true;
-      }
-      pages.push({
-        previewUrl: med,
-        highResUrl: toXUrl(u, 'jpg', 'large'),
-        origUrl: toXUrl(u, null, 'orig')
-      });
-    }
-    if (pages.length === 0 || !matchedClicked) return false;
-
-    var engageArticle = findTweetContainerFromEl(img) || mediaContainer || null;
-    window.__sleipnirActiveXArticle = engageArticle;
-    window.__sleipnirActiveXTweetId = tweetId;
-    window.__sleipnirActiveXMediaId = extractMediaId(src);
-
-    e.preventDefault();
-    e.stopPropagation();
-    sendBridge({
-      type: 'openViewer',
-      site: 'x',
-      artworkId: tweetId,
-      pages: pages,
-      index: startIndex
-    });
-
-    // Prefetch nearby timeline images in background
-    try {
-      var allImgs = document.querySelectorAll('article[data-testid="tweet"] img[src*="pbs.twimg.com/media/"]');
-      var prefetch = [];
-      for (var j = 0; j < allImgs.length && prefetch.length < 8; j++) {
-        var pu = toXUrl(allImgs[j].currentSrc || allImgs[j].src || '', 'webp', 'medium');
-        if (isTargetImgUrl(pu) && !seen[pu]) {
-          seen[pu] = true;
-          prefetch.push(pu);
-        }
-      }
-      if (prefetch.length > 0) sendBridge({ type: 'prefetchUrls', urls: prefetch });
-    } catch (err) {}
-    return true;
-  }
-
   function handlePixivClick(img, e) {
     var src = img.currentSrc || img.src || '';
     if (src.indexOf('https://i.pximg.net/') !== 0) return false;
@@ -732,7 +700,6 @@ object SiteInjector {
     if (!match || !window.__sleipnirPort) return false;
 
     var illustId = match[1];
-    // Reject unrelated/recommended artwork thumbnails whose URL does not belong to this artwork ID
     if (src.indexOf('/' + illustId + '_') < 0) return false;
     var link = img.closest('a[href*="/artworks/"]');
     if (link) {
@@ -748,10 +715,10 @@ object SiteInjector {
 
     e.preventDefault();
     e.stopPropagation();
+    if (e.stopImmediatePropagation) e.stopImmediatePropagation();
 
     var reqSeq = ++window.__sleipnirPixivReqSeq;
 
-    // Stage 1: Open immediately using currently displayed preview image (already in Rust L1 RAM)
     sendBridge({
       type: 'openViewer',
       site: 'pixiv',
@@ -760,7 +727,6 @@ object SiteInjector {
       artworkId: illustId
     });
 
-    // Stage 2: Fetch full pages list using authenticated same-origin WebView session
     fetch('/ajax/illust/' + illustId + '/pages', { credentials: 'include' })
       .then(function(r) { return r.ok ? r.json() : null; })
       .then(function(data) {
@@ -787,11 +753,27 @@ object SiteInjector {
       .catch(function() {});
     return true;
   }
+"""
+
+    private const val CLICK_DISPATCH_JS = """
+  // Remove legacy injected style if present (content-visibility conflicts with X VirtualScroller & Pixiv layout)
+  try {
+    var existingStyle = document.getElementById('sleipnir-lite-css');
+    if (existingStyle && existingStyle.parentNode) {
+      existingStyle.parentNode.removeChild(existingStyle);
+    }
+  } catch (e) {}
+
+  if (window.__sleipnirInjected) return;
+  window.__sleipnirInjected = true;
+  window.__sleipnirPixivReqSeq = 0;
 
   document.addEventListener('click', function(e) {
     if (!e || !e.target) return;
     if (e.target.closest('video,canvas')) return;
-    var img = e.target.tagName === 'IMG' ? e.target : (e.target.querySelector && e.target.closest('a') ? e.target.closest('a').querySelector('img') : null);
+    var img = e.target.tagName === 'IMG'
+      ? e.target
+      : (e.target.querySelector && e.target.closest('a') ? e.target.closest('a').querySelector('img') : null);
     if (!img) return;
     if (isX) {
       handleXClick(img, e);
@@ -799,6 +781,12 @@ object SiteInjector {
       handlePixivClick(img, e);
     }
   }, true);
-})();
 """
+
+    private val INJECT_SCRIPT = "(function() {\n" +
+        BRIDGE_CORE_JS +
+        X_SITE_JS +
+        PIXIV_SITE_JS +
+        CLICK_DISPATCH_JS +
+        "})();"
 }
