@@ -92,12 +92,7 @@ pub fn record_history_entry(
     now_secs: u64,
 ) {
     let clean_url = url.trim();
-    let lower = clean_url.to_ascii_lowercase();
-    if clean_url.is_empty()
-        || lower == "about:blank"
-        || lower.starts_with("javascript:")
-        || lower.starts_with("data:")
-    {
+    if !crate::url_utils::is_http_or_https(clean_url) {
         return;
     }
 
