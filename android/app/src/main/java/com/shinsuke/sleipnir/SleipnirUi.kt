@@ -492,6 +492,7 @@ object BookmarksScreen {
         onRestoreClosedTab: () -> Unit,
         onImportHtmlBookmarks: () -> Unit,
         onLoadHistoryAsync: ((List<HistoryItem>) -> Unit) -> Unit,
+        initialTab: Int = 0,
     ): Dialog? {
         val act = context as? Activity
         if (act != null && (act.isFinishing || act.isDestroyed)) return null
@@ -518,7 +519,7 @@ object BookmarksScreen {
         }
 
         // State
-        var activeTab = 0 // 0=フォルダ, 1=ラベル, 2=履歴, 3=閉じたタブ
+        var activeTab = initialTab.coerceIn(0, 3) // 0=フォルダ, 1=ラベル, 2=履歴, 3=閉じたタブ
         var currentFolderId: Long? = null // null = root view
         var selectedLabelFolderId: Long? = null // null = all labels
         var searchQuery = ""

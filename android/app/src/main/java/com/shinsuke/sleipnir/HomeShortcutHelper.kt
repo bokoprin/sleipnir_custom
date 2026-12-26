@@ -112,7 +112,7 @@ object HomeShortcutHelper {
             .setNegativeButton("キャンセル", null)
             .setPositiveButton("追加") { _, _ ->
                 val chosenTitle = titleInput.text?.toString().orEmpty()
-                requestPin(activity, sm, url, chosenTitle, favicon)
+                requestPin(activity, sm, url, chosenTitle, previewBmp)
             }
             .show()
     }
@@ -122,7 +122,7 @@ object HomeShortcutHelper {
         sm: ShortcutManager,
         url: String,
         rawTitle: String,
-        favicon: Bitmap?,
+        iconBmp: Bitmap,
     ) {
         val baseTitle = rawTitle.trim().ifBlank { extractHostLabel(url) }
         val shortLabel = baseTitle.take(30)
@@ -132,7 +132,6 @@ object HomeShortcutHelper {
             putExtra(EXTRA_FROM_HOME_SHORTCUT, true)
         }
         val shortcutId = "web_${url.hashCode().toUInt().toString(16)}_${System.currentTimeMillis()}"
-        val iconBmp = buildAdaptiveBitmap(url, favicon)
 
         val info = ShortcutInfo.Builder(activity, shortcutId)
             .setShortLabel(shortLabel)
