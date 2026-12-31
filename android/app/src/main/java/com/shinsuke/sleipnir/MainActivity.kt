@@ -83,6 +83,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     private var isEditingUrl: Boolean = false
     private var isPageLoading: Boolean = false
     private var browserFullscreenMode: Boolean = false
+    private var autoHiddenChromeForX: Boolean = false
     private var backInvokedCallback: OnBackInvokedCallback? = null
     private var pendingStorageCallback: ((Boolean) -> Unit)? = null
     private var cachedLeftInset: Int = 0
@@ -463,7 +464,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                 cachedNavLeftInset = navOnly.left
                 cachedNavRightInset = navOnly.right
                 cachedNavBottomInset = navOnly.bottom
-                if (browserFullscreenMode) {
+                if (browserFullscreenMode && !isActiveTabX()) {
                     rootLayout.setPadding(navOnly.left, 0, navOnly.right, 0)
                 } else {
                     rootLayout.setPadding(sysWithIme.left, sysWithIme.top, sysWithIme.right, sysWithIme.bottom)
@@ -479,7 +480,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                     cachedNavLeftInset = cachedLeftInset
                     cachedNavRightInset = cachedRightInset
                     cachedNavBottomInset = cachedBottomInset
-                    if (browserFullscreenMode) {
+                    if (browserFullscreenMode && !isActiveTabX()) {
                         rootLayout.setPadding(cachedNavLeftInset, 0, cachedNavRightInset, 0)
                     } else {
                         rootLayout.setPadding(
@@ -590,6 +591,14 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             if (::nativeImageViewer.isInitialized && nativeImageViewer.isOpen) {
                 nativeImageViewer.close()
             }
+            if (autoHiddenChromeForX) {
+                setXAutoHiddenChrome(false)
+            }
+            if (browserFullscreenMode) {
+                syncFullscreenSystemBarsAndPadding()
+            }
+        } else if (autoHiddenChromeForX && !isXUrl(active?.url)) {
+            setXAutoHiddenChrome(false)
         }
         lastRenderedActiveTabId = activeId
         if (active != null) {
@@ -597,7 +606,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                 webViewPool.showTab(active)
                 val wv = webViewPool.getCurrentWebView()
                 val prog = wv?.progress ?: 100
-                if (prog in 1..99 && !browserFullscreenMode) {
+                if (prog in 1..99 && !browserFullscreenMode && !autoHiddenChromeForX) {
                     isPageLoading = true
                     reloadBtn.text = "✕"
                     progressBar.visibility = View.VISIBLE
@@ -642,6 +651,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
 
     private fun enterUrlEditMode() {
         if (browserFullscreenMode) setBrowserFullscreen(false)
+        if (autoHiddenChromeForX) setXAutoHiddenChrome(false)
         if (findBar.visibility == View.VISIBLE) closeFindBar()
         if (!isEditingUrl) {
             isEditingUrl = true
@@ -789,12 +799,61 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         uiHandler.postDelayed(hideFullscreenControlsRunnable, 3500L)
     }
 
+    private fun isXUrl(url: String?): Boolean {
+        val host = UrlSecurity.extractHostSafe(url).trimEnd('.')
+        return host == "x.com" || host.endsWith(".x.com") || host == "twitter.com" || host.endsWith(".twitter.com")
+    }
+
+    private fun isActiveTabX(): Boolean = isXUrl(snapshot.activeTab()?.url)
+
+    private fun setXAutoHiddenChrome(hidden: Boolean, syncJs: Boolean = true) {
+        if (browserFullscreenMode) return
+        val shouldHide = hidden &&
+            isActiveTabX() &&
+            !isEditingUrl &&
+            findBar.visibility != View.VISIBLE &&
+            quickMenuSheet == null &&
+            !(::nativeImageViewer.isInitialized && nativeImageViewer.isOpen) &&
+            fullscreenContainer.visibility != View.VISIBLE
+        if (autoHiddenChromeForX == shouldHide) return
+        autoHiddenChromeForX = shouldHide
+        if (shouldHide) {
+            urlBar.visibility = View.GONE
+            tabBar.visibility = View.GONE
+            progressBar.visibility = View.GONE
+        } else {
+            urlBar.visibility = View.VISIBLE
+            tabBar.visibility = View.VISIBLE
+            if (isPageLoading) {
+                progressBar.visibility = View.VISIBLE
+            }
+            if (syncJs && isActiveTabX()) {
+                webViewPool.getCurrentWebView()?.evaluateJavascript(
+                    "window.__sleipnirSetXChromeHidden && window.__sleipnirSetXChromeHidden(false);",
+                    null,
+                )
+            }
+        }
+    }
+
+    private fun syncFullscreenSystemBarsAndPadding() {
+        if (fullscreenContainer.visibility == View.VISIBLE) return
+        if (browserFullscreenMode && !isActiveTabX()) {
+            applyImmersiveSystemBars(hide = true)
+            rootLayout.setPadding(cachedNavLeftInset, 0, cachedNavRightInset, 0)
+        } else {
+            applyImmersiveSystemBars(hide = false)
+            rootLayout.setPadding(cachedLeftInset, cachedTopInset, cachedRightInset, cachedBottomInset)
+        }
+    }
+
     override fun onOpenQuickMenu() {
         if (quickMenuSheet != null) {
             closeQuickMenu()
             return
         }
         if (isEditingUrl) exitUrlEditMode()
+        if (autoHiddenChromeForX) setXAutoHiddenChrome(false)
         uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
         if (browserFullscreenMode) {
             fullscreenControlsBar.visibility = View.GONE
@@ -913,14 +972,14 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         if (browserFullscreenMode == enabled) return
         browserFullscreenMode = enabled
         if (enabled) {
+            autoHiddenChromeForX = false
             if (isEditingUrl) exitUrlEditMode()
             if (findBar.visibility == View.VISIBLE) closeFindBar()
             urlBar.visibility = View.GONE
             tabBar.visibility = View.GONE
             progressBar.visibility = View.GONE
-            applyImmersiveSystemBars(hide = true)
+            syncFullscreenSystemBarsAndPadding()
             showFullscreenControlsTemporarily()
-            rootLayout.setPadding(cachedNavLeftInset, 0, cachedNavRightInset, 0)
             val host = snapshot.activeTab()?.url?.let {
                 try { Uri.parse(it).host } catch (_: Exception) { null }
             } ?: ""
@@ -930,15 +989,15 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
                 Toast.LENGTH_LONG,
             ).show()
         } else {
+            autoHiddenChromeForX = false
             uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
             fullscreenControlsBar.visibility = View.GONE
             urlBar.visibility = View.VISIBLE
             tabBar.visibility = View.VISIBLE
-            rootLayout.setPadding(cachedLeftInset, cachedTopInset, cachedRightInset, cachedBottomInset)
+            syncFullscreenSystemBarsAndPadding()
             if (isPageLoading) {
                 progressBar.visibility = View.VISIBLE
             }
-            applyImmersiveSystemBars(hide = false)
         }
     }
 
@@ -1002,6 +1061,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
     }
 
     private fun openFindBar() {
+        if (autoHiddenChromeForX) setXAutoHiddenChrome(false)
         findBar.visibility = View.VISIBLE
         findInput.requestFocus()
         webViewPool.getCurrentWebView()?.setFindListener { activeMatchOrdinal, numberOfMatches, _ ->
@@ -1333,7 +1393,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         if (progress in 1..99) {
             isPageLoading = true
             reloadBtn.text = "✕"
-            progressBar.visibility = if (browserFullscreenMode) View.GONE else View.VISIBLE
+            progressBar.visibility = if (browserFullscreenMode || autoHiddenChromeForX) View.GONE else View.VISIBLE
             progressBar.progress = progress
         } else {
             isPageLoading = false
@@ -1348,6 +1408,12 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             tabs = snapshot.tabs.map { if (it.id == tabId) it.copy(url = url) else it },
         )
         if (snapshot.activeTab()?.id == tabId) {
+            if (autoHiddenChromeForX && !isXUrl(url)) {
+                setXAutoHiddenChrome(false)
+            }
+            if (browserFullscreenMode) {
+                syncFullscreenSystemBarsAndPadding()
+            }
             snapshot.activeTab()?.let { updateAddressDisplay(it) }
             if (!urlInput.hasFocus()) {
                 urlInput.setText(url)
@@ -1384,6 +1450,12 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             },
         )
         if (snapshot.activeTab()?.id == tabId) {
+            if (autoHiddenChromeForX && !isXUrl(url)) {
+                setXAutoHiddenChrome(false)
+            }
+            if (browserFullscreenMode) {
+                syncFullscreenSystemBarsAndPadding()
+            }
             snapshot.activeTab()?.let { active ->
                 updateAddressDisplay(active)
                 val dark = snapshot.settings.darkMode
@@ -1462,7 +1534,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         fullscreenContainer.visibility = View.GONE
         fullscreenContainer.removeAllViews()
         cb?.onCustomViewHidden()
-        applyImmersiveSystemBars(hide = browserFullscreenMode)
+        applyImmersiveSystemBars(hide = browserFullscreenMode && !isActiveTabX())
     }
 
     override fun onShowFileChooser(
@@ -1521,6 +1593,7 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
             if (isFinishing || isDestroyed) return@runOnUiThread
             if (snapshot.activeTab()?.isIncognito == true) return@runOnUiThread
             closeQuickMenu()
+            if (autoHiddenChromeForX) setXAutoHiddenChrome(false)
             uiHandler.removeCallbacks(hideFullscreenControlsRunnable)
             fullscreenControlsBar.visibility = View.GONE
             val sourceTabId = snapshot.activeTab()?.id ?: -1L
@@ -1550,6 +1623,13 @@ class MainActivity : Activity(), WebViewHostCallbacks, TabBarCallbacks, ViewerBr
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    override fun onChromeVisibilityChanged(visible: Boolean) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            setXAutoHiddenChrome(!visible, syncJs = false)
         }
     }
 

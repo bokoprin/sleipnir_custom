@@ -549,6 +549,263 @@ object SiteInjector {
     } catch (err) {}
     return true;
   }
+
+  var supportsCssTranslate = !!(window.CSS && CSS.supports && CSS.supports('translate', '0px 10px'));
+  var xChromeHidden = false;
+  var xChromeLastToggleMs = 0;
+  var xBarCache = { top: [], bottom: [], fab: [], scannedAt: 0 };
+  var xScrollMap = new WeakMap();
+  var xScrollRaf = false;
+  var xPendingTarget = null;
+  var xLastPath = location.pathname;
+
+  function isExcludedChromeEl(el) {
+    if (!el || !el.getAttribute) return true;
+    var role = (el.getAttribute('role') || '').toLowerCase();
+    if (role === 'dialog' || role === 'menu' || role === 'alert' || role === 'alertdialog') return true;
+    if (el.closest && el.closest('[role="dialog"],[role="menu"],[role="alertdialog"]')) return true;
+    if (el.querySelector && el.querySelector('input,textarea,[contenteditable="true"]')) return true;
+    return false;
+  }
+
+  function hasAncestorIn(el, list) {
+    var cur = el.parentElement;
+    while (cur) {
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] === cur) return true;
+      }
+      cur = cur.parentElement;
+    }
+    return false;
+  }
+
+  function scanXFixedBars(force) {
+    var now = Date.now();
+    if (!force && now - xBarCache.scannedAt < 2000 && (xBarCache.top.length > 0 || xBarCache.bottom.length > 0)) {
+      var alive = true;
+      for (var c = 0; c < xBarCache.top.length; c++) {
+        if (!document.contains(xBarCache.top[c])) { alive = false; break; }
+      }
+      if (alive) {
+        for (var c2 = 0; c2 < xBarCache.bottom.length; c2++) {
+          if (!document.contains(xBarCache.bottom[c2])) { alive = false; break; }
+        }
+      }
+      if (alive) return xBarCache;
+    }
+
+    var vw = window.innerWidth || document.documentElement.clientWidth || 360;
+    var vh = window.innerHeight || document.documentElement.clientHeight || 720;
+    var topCandidates = [];
+    var bottomCandidates = [];
+    var fabCandidates = [];
+
+    var nodes = document.querySelectorAll('header, nav, [role="tablist"], a, button, [role="button"], div');
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (!el || !el.getBoundingClientRect) continue;
+      if (el.tagName === 'DIV' && el.children.length === 0) continue;
+      var st = window.getComputedStyle(el);
+      if (!st) continue;
+      if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
+      var pos = st.position;
+      if (pos !== 'fixed' && pos !== 'sticky') continue;
+      if (isExcludedChromeEl(el)) continue;
+
+      var rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+
+      // Top fixed/sticky header bar
+      if (rect.top <= 6 && rect.height >= 36 && rect.height <= 200 && rect.width >= vw * 0.65) {
+        topCandidates.push(el);
+        continue;
+      }
+
+      // Bottom fixed/sticky navigation bar (including pill-style floating bar)
+      if (vh - rect.bottom <= 40 && rect.height >= 40 && rect.height <= 130 && rect.width >= vw * 0.40) {
+        bottomCandidates.push(el);
+        continue;
+      }
+
+      // Bottom-right floating action button (compose '+' button)
+      if (
+        pos === 'fixed' &&
+        vh - rect.bottom <= 150 &&
+        vw - rect.right <= 40 &&
+        rect.width >= 40 && rect.width <= 84 &&
+        rect.height >= 40 && rect.height <= 84 &&
+        (el.tagName === 'A' || el.tagName === 'BUTTON' || el.getAttribute('role') === 'button' || el.querySelector('a,button,[role="button"]'))
+      ) {
+        fabCandidates.push(el);
+      }
+    }
+
+    var topBars = [];
+    for (var t = 0; t < topCandidates.length; t++) {
+      if (!hasAncestorIn(topCandidates[t], topCandidates)) topBars.push(topCandidates[t]);
+    }
+    var bottomBars = [];
+    for (var b = 0; b < bottomCandidates.length; b++) {
+      if (!hasAncestorIn(bottomCandidates[b], bottomCandidates)) bottomBars.push(bottomCandidates[b]);
+    }
+    var fabButtons = [];
+    for (var f = 0; f < fabCandidates.length; f++) {
+      var fel = fabCandidates[f];
+      if (!hasAncestorIn(fel, fabCandidates) && !hasAncestorIn(fel, bottomBars)) {
+        fabButtons.push(fel);
+      }
+    }
+
+    xBarCache = { top: topBars, bottom: bottomBars, fab: fabButtons, scannedAt: now };
+    return xBarCache;
+  }
+
+  function setBarShift(el, offsetValue, hidePointer) {
+    if (!el || !el.style) return;
+    if (supportsCssTranslate) {
+      el.style.transition = 'translate 180ms ease-out';
+      el.style.translate = offsetValue || '';
+    } else {
+      if (el.dataset && el.dataset.sleipnirOrigTransform === undefined) {
+        el.dataset.sleipnirOrigTransform = el.style.transform || '';
+      }
+      el.style.transition = 'transform 180ms ease-out';
+      if (offsetValue) {
+        el.style.transform = (el.dataset && el.dataset.sleipnirOrigTransform ? el.dataset.sleipnirOrigTransform + ' ' : '') + 'translateY(' + offsetValue.split(' ')[1] + ')';
+      } else {
+        el.style.transform = (el.dataset && el.dataset.sleipnirOrigTransform) || '';
+      }
+    }
+    if (hidePointer) {
+      el.style.pointerEvents = 'none';
+    } else if (el.style.pointerEvents === 'none') {
+      el.style.pointerEvents = '';
+    }
+  }
+
+  function applyXChromeHidden(hidden, forceNotify) {
+    var next = !!hidden;
+    var changed = next !== xChromeHidden;
+    xChromeHidden = next;
+    if (changed) xChromeLastToggleMs = Date.now();
+
+    var bars = scanXFixedBars(false);
+    for (var i = 0; i < bars.top.length; i++) {
+      setBarShift(bars.top[i], next ? '0px calc(-100% - 12px)' : '', next);
+    }
+    for (var j = 0; j < bars.bottom.length; j++) {
+      setBarShift(bars.bottom[j], next ? '0px calc(100% + 28px)' : '', next);
+    }
+    for (var k = 0; k < bars.fab.length; k++) {
+      setBarShift(bars.fab[k], next ? '0px 56px' : '', false);
+    }
+
+    if (changed || forceNotify) {
+      sendBridge({ type: 'chromeVisibility', visible: !next });
+    }
+  }
+
+  window.__sleipnirSetXChromeHidden = function(hidden) {
+    applyXChromeHidden(hidden, false);
+  };
+
+  function getScrollInfo(target) {
+    if (!target || target === document || target === window || target === document.documentElement || target === document.body) {
+      var se = document.scrollingElement || document.documentElement;
+      return {
+        key: document.documentElement,
+        scrollTop: window.scrollY || (se ? se.scrollTop : 0) || 0,
+        scrollHeight: se ? se.scrollHeight : 0,
+        clientHeight: window.innerHeight || (se ? se.clientHeight : 0) || 0
+      };
+    }
+    if (!target.getBoundingClientRect) return null;
+    var vh = window.innerHeight || 720;
+    if (target.clientHeight < vh * 0.5) return null;
+    if (target.scrollHeight <= target.clientHeight + 40) return null;
+    return {
+      key: target,
+      scrollTop: target.scrollTop || 0,
+      scrollHeight: target.scrollHeight || 0,
+      clientHeight: target.clientHeight || 0
+    };
+  }
+
+  function processXScroll() {
+    xScrollRaf = false;
+    var info = getScrollInfo(xPendingTarget);
+    xPendingTarget = null;
+    if (!info) return;
+
+    if (location.pathname !== xLastPath) {
+      xLastPath = location.pathname;
+      xBarCache.scannedAt = 0;
+      xScrollMap.set(info.key, { lastY: info.scrollTop, accum: 0 });
+      applyXChromeHidden(false, true);
+      return;
+    }
+
+    var state = xScrollMap.get(info.key);
+    if (!state) {
+      xScrollMap.set(info.key, { lastY: info.scrollTop, accum: 0 });
+      return;
+    }
+
+    var dy = info.scrollTop - state.lastY;
+    state.lastY = info.scrollTop;
+    if (info.scrollTop <= 40) {
+      state.accum = 0;
+      if (xChromeHidden) applyXChromeHidden(false, false);
+      return;
+    }
+    if (Math.abs(dy) < 2) return;
+
+    // Ignore rubber-band bounce at the very bottom
+    if (info.scrollTop + info.clientHeight >= info.scrollHeight - 4 && dy < 0 && xChromeHidden) {
+      return;
+    }
+
+    if ((state.accum > 0 && dy < 0) || (state.accum < 0 && dy > 0)) {
+      state.accum = 0;
+    }
+    state.accum += dy;
+
+    var now = Date.now();
+    if (now - xChromeLastToggleMs < 220) return;
+
+    if (!xChromeHidden && state.accum >= 32) {
+      state.accum = 0;
+      applyXChromeHidden(true, false);
+    } else if (xChromeHidden && state.accum <= -24) {
+      state.accum = 0;
+      applyXChromeHidden(false, false);
+    }
+  }
+
+  function bindXScrollChrome() {
+    if (!isX || window.__sleipnirXScrollBound) return;
+    window.__sleipnirXScrollBound = true;
+    window.addEventListener('scroll', function(e) {
+      xPendingTarget = e && e.target ? e.target : document;
+      if (!xScrollRaf) {
+        xScrollRaf = true;
+        requestAnimationFrame(processXScroll);
+      }
+    }, { passive: true, capture: true });
+    window.addEventListener('focusin', function(e) {
+      var t = e && e.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) {
+        applyXChromeHidden(false, false);
+      }
+    }, true);
+    window.addEventListener('popstate', function() {
+      xBarCache.scannedAt = 0;
+      applyXChromeHidden(false, true);
+    });
+    window.addEventListener('resize', function() {
+      xBarCache.scannedAt = 0;
+    }, { passive: true });
+  }
 """
 
     private const val PIXIV_SITE_JS = """
@@ -763,6 +1020,10 @@ object SiteInjector {
       existingStyle.parentNode.removeChild(existingStyle);
     }
   } catch (e) {}
+
+  if (isX) {
+    bindXScrollChrome();
+  }
 
   if (window.__sleipnirInjected) return;
   window.__sleipnirInjected = true;

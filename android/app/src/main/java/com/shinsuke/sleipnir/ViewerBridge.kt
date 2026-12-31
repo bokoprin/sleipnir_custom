@@ -28,6 +28,7 @@ interface ViewerBridgeCallbacks {
     )
     fun onPrefetchUrls(urls: Array<String>)
     fun onEngageResult(message: String)
+    fun onChromeVisibilityChanged(visible: Boolean)
 }
 
 /**
@@ -86,6 +87,12 @@ object ViewerMessageHandler {
                     val msg = env.optString("message", "").trim()
                     if (msg.isNotEmpty() && msg.length <= 120) {
                         callbacks.onEngageResult(msg)
+                    }
+                }
+                "chromeVisibility" -> {
+                    if (resolveViewerSite("", fallbackPageUrl) == ViewerSite.X) {
+                        val visible = env.optBoolean("visible", true)
+                        callbacks.onChromeVisibilityChanged(visible)
                     }
                 }
             }
